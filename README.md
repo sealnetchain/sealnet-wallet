@@ -1,68 +1,91 @@
-# SealNet Desktop (`sealnet-desktop`)
+# SealNet Wallet & Cockpit
 
-Open-source, non-custodial **Self-Custody Wallet (`$SLNT` + `SEALGOLD`)** and **1-Click KAWPOW Easy Miner** built with **Tauri v2 + React 19 + TypeScript + Tailwind CSS v4**.
+[![Latest Release](https://img.shields.io/github/v/release/sealnetchain/sealnet-wallet?style=flat-square&color=194232)](https://github.com/sealnetchain/sealnet-wallet/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-D4AF37.svg?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/sealnetchain/sealnet-wallet/releases/latest/download/SealNet.Desktop_1.0.0_x64-setup.exe)
 
-Designed so home PC users can create an `S...` wallet and start mining `$SLNT` on `stratum+tcp://stratum.sealnetchain.tech:3333` in under 60 seconds.
+Official **100% non-custodial wallet** and **1-click KAWPOW GPU mining cockpit** for **SealNet (`$SLNT`)** and **SealGold (`SEALGOLD`)**.
 
----
-
-## Features
-
-### 1. Self-Custody Wallet (`$SLNT` + `SEALGOLD`)
-- **Create New Wallet:** 12-word BIP39 mnemonic (`@scure/bip39`), interactive 3-word backup verification, local password encryption (PBKDF2-SHA256 + AES-256-GCM + OS keychain integration), `S...` receive address (`pubKeyHash: 63`, `wif: 128`), QR code, and 1-click copy.
-- **Import Wallet:** Restore from 12/24-word BIP39 mnemonic or WIF private key.
-- **Dual-Asset Balances & Transfers:** Fetches UTXOs, `$SLNT` balance, `SEALGOLD` balance, and tx history from configurable public explorer endpoints (`https://explorer.sealnetchain.tech`).
-- **100% Local Offline Signing:** Builds and signs transactions locally via `@scure/bip32` + `bitcoinjs-lib` and broadcasts raw hex via `POST /api/tx/broadcast`.
-
-### 2. 1-Click Easy Miner (Auto GPU Detection + Live Telemetry)
-- **Auto GPU Detection:** Detects discrete NVIDIA & AMD GPUs (`nvidia-smi`, WMI `Win32_VideoController`, Linux `/sys/class/drm`), showing Brand, Exact Model Name, VRAM (GB), and Driver Version while ignoring integrated GPUs `< 3 GB` VRAM.
-- **Optimal KAWPOW Backend Auto-Selection:**
-  - **NVIDIA-only:** `rigel -a kawpow -o stratum+tcp://stratum.sealnetchain.tech:3333 -u <WALLET>.<WORKER> -p x`
-  - **AMD-only:** `teamredminer -a kawpow -o stratum+tcp://stratum.sealnetchain.tech:3333 -u <WALLET>.<WORKER> -p x`
-  - **Mixed NVIDIA + AMD:** `bzminer -a kawpow -w <WALLET>.<WORKER> -p stratum+tcp://stratum.sealnetchain.tech:3333`
-- **Live GPU Telemetry (2s polling):** Core Load (%), VRAM Load (%), GPU Temp (°C), Power Draw (W), Fan Speed (%), Live Hashrate (MH/s), and Accepted/Rejected Shares.
-- **Intensity Presets & Game Guard:** `Eco / Quiet`, `Balanced`, `Max Performance`, plus **Pause While Gaming** auto-pause/resume.
-- **Live Mined `$SLNT` Tracker:** Polls `https://pool.sealnetchain.tech/api/miner/<WALLET>` and `/api/stats` for Estimated Daily Earnings (`SLNT/day`), Unpaid Pool Balance, and Confirmed Payouts.
+Built with Tauri v2, Rust, and React, SealNet Cockpit enables everyday PC and gaming GPU owners to secure their keys locally, monitor live blockchain telemetry, and mine `$SLNT` on the official SealNet Mainnet without command-line configuration.
 
 ---
 
-## Configuration (`config.json`)
+## Download (Windows 10/11 64-bit)
 
-All endpoints, network bytes, and miner binary paths live in [`config.json`](./config.json) with **zero hardcoded secrets or server credentials**.
+* **Direct Installer:** [SealNet.Desktop_1.0.0_x64-setup.exe (18.03 MB)](https://github.com/sealnetchain/sealnet-wallet/releases/latest/download/SealNet.Desktop_1.0.0_x64-setup.exe)
+* **All Releases & Checksums:** [GitHub Releases](https://github.com/sealnetchain/sealnet-wallet/releases)
 
-## Development
+### SHA-256 Checksum Verification
+Verify the installer integrity in PowerShell before running:
+
+```powershell
+Get-FileHash .\SealNet.Desktop_1.0.0_x64-setup.exe -Algorithm SHA256
+```
+
+Expected `v1.0.0` SHA-256 hash:
+```text
+c7d35bcc21877761185cc184af2826095a8455a6c9eee3627f956ae91c966c1b
+```
+
+> **Windows SmartScreen Notice:** Because `v1.0.0` is an initial community release, Windows Defender SmartScreen may display an *"Unknown publisher"* prompt on first run. Verify the SHA-256 hash above, click **More info**, and select **Run anyway**.
+
+---
+
+## Key Features
+
+* **100% Non-Custodial S-Wallet:** Private keys and recovery phrases are generated locally and encrypted at rest using **PBKDF2-SHA256** (600,000 iterations) + **AES-256-GCM** alongside native OS Keychain integration. Keys never leave your machine.
+* **1-Click KAWPOW GPU Mining:** Automatic GPU detection with integrated support for **NVIDIA (`Rigel`)** and **AMD (`TeamRedMiner` / `BzMiner`)**, featuring **Eco**, **Balanced**, and **Max** power profiles.
+* **Live Network & Pool Telemetry:** Real-time Chain Tip synchronization, pool payout progress tracking (`pool.sealnetchain.tech`), hardware temperature/power monitoring, and Console Focus Mode.
+* **Offline Transaction Signing & Cold Backup:** Sign `$SLNT` transactions locally, receive via QR code, and export password-encrypted `.sealbackup` files for USB cold storage.
+* **Hardened Security Architecture:** Strict Content Security Policy (CSP), scoped Tauri v2 window capabilities, SSRF-protected network requests, and argument-validated sidecar execution.
+
+---
+
+## Official Ecosystem Links
+
+* **Website:** [sealnetchain.tech](https://sealnetchain.tech)
+* **Block Explorer:** [explorer.sealnetchain.tech](https://explorer.sealnetchain.tech)
+* **Official Mining Pool:** `stratum+tcp://pool.sealnetchain.tech:3333`
+* **Core Blockchain Node (`sealnetd`):** [sealnetchain/sealnet-core](https://github.com/sealnetchain/sealnet-core)
+
+---
+
+## Build from Source
 
 ### Prerequisites
-- Node.js 20+
-- Rust (`rustup`) & Tauri v2 system dependencies (for native desktop builds)
+* **Node.js** `v20+` and `npm`
+* **Rust** (`rustup` stable toolchain)
+* **Windows:** Microsoft C++ Build Tools & WebView2 Runtime
 
-### Commands
+### Development & Production Build
+
 ```bash
-# Install dependencies
+# 1. Clone the repository
+git clone https://github.com/sealnetchain/sealnet-wallet.git
+cd sealnet-wallet
+
+# 2. Install frontend dependencies
 npm install
 
-# Run unit tests (wallet crypto, tx builder, miner selector, config)
-npm test
-
-# Run frontend in browser dev mode
-npm run dev
-
-# Build frontend bundle
-npm run build
-
-# Run full Tauri v2 desktop app in dev mode (requires Rust)
+# 3. Run in development mode
 npm run tauri dev
 
-# Build distributable Windows/Linux installers (requires Rust)
+# 4. Build production Windows NSIS installer
 npm run tauri build
 ```
 
-## Miner Binaries Placement
-Place verified open-source/official KAWPOW miner binaries in the paths configured in `config.json` (or bundle them into `src-tauri/miners/`):
-- `miners/rigel/rigel.exe` (or `rigel` on Linux)
-- `miners/teamredminer/teamredminer.exe` (or `teamredminer` on Linux)
-- `miners/bzminer/bzminer.exe` (or `bzminer` on Linux)
+The compiled installer will be generated at `src-tauri/target/release/bundle/nsis/`.
+
+---
+
+## Roadmap
+
+* **v1.0.0 (Current):** Windows x64 Desktop Wallet & 1-Click KAWPOW Mining Cockpit
+* **v1.1.0:** Multi-wallet account switcher & safe wallet de-link workflow
+* **v1.2.0+:** macOS, Linux (`AppImage` / `.deb`), Android, and iOS companion wallet builds
+
+---
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+Released under the [MIT License](LICENSE).
