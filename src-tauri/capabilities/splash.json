@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "splashscreen",
+  "description": "Minimal least-privilege capability for the startup splash window",
+  "windows": ["splashscreen"],
+  "permissions": [
+    "core:event:default"
+  ]
+}

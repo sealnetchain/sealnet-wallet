@@ -1,0 +1,77 @@
+{
+  "appName": "SealNet Desktop",
+  "version": "1.0.0",
+  "network": {
+    "name": "SealNet Mainnet",
+    "ticker": "SLNT",
+    "secondaryAsset": "SEALGOLD",
+    "addressPrefix": "S",
+    "pubKeyHash": 63,
+    "scriptHash": 122,
+    "wif": 128,
+    "bip44CoinType": 175,
+    "derivationPath": "m/44'/175'/0'/0/0",
+    "satoshisPerCoin": 100000000,
+    "defaultFeeRateSatPerByte": 2000,
+    "dustThresholdSat": 1000
+  },
+  "endpoints": {
+    "explorerBaseUrl": "https://explorer.sealnetchain.tech",
+    "addressInfoPath": "/api/v1/address/{address}",
+    "addressTxHistoryPath": "/api/v1/address/{address}/txs",
+    "txDetailPath": "/api/v1/tx/{txid}",
+    "txBroadcastPath": "/api/tx/broadcast",
+    "poolBaseUrl": "https://pool.sealnetchain.tech",
+    "poolStatsPath": "/api/stats",
+    "poolMinerPath": "/api/miner/{address}",
+    "stratumUrl": "stratum+tcp://stratum.sealnetchain.tech:3333"
+  },
+  "miner": {
+    "defaultWorkerName": "home-pc",
+    "minDiscreteVramGb": 3,
+    "telemetryPollIntervalMs": 2000,
+    "poolPollIntervalMs": 15000,
+    "payoutThresholdSlnt": 5,
+    "defaultIntensity": "balanced",
+    "defaultPauseWhileGaming": true,
+    "binaries": {
+      "rigel": {
+        "windows": "miners/rigel/rigel.exe",
+        "linux": "miners/rigel/rigel",
+        "apiPort": 5000
+      },
+      "teamredminer": {
+        "windows": "miners/teamredminer/teamredminer.exe",
+        "linux": "miners/teamredminer/teamredminer",
+        "apiPort": 4028
+      },
+      "bzminer": {
+        "windows": "miners/bzminer/bzminer.exe",
+        "linux": "miners/bzminer/bzminer",
+        "apiPort": 4014
+      }
+    },
+    "gamingProcesses": [
+      "cs2.exe",
+      "cs2",
+      "dota2.exe",
+      "dota2",
+      "valorant-win64-shipping.exe",
+      "valorant.exe",
+      "fortniteclient-win64-shipping.exe",
+      "eldenring.exe",
+      "cyberpunk2077.exe",
+      "r5apex.exe",
+      "overwatch.exe",
+      "gta5.exe",
+      "javaw.exe",
+      "minecraft.windows.exe",
+      "wow.exe",
+      "league of legends.exe",
+      "cod.exe",
+      "helldivers2.exe",
+      "baldursgate3.exe",
+      "bg3.exe"
+    ]
+  }
+}

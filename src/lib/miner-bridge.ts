@@ -1,0 +1,616 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import {
+  isPermissionGranted,
+  requestPermission,
+  sendNotification,
+} from "@tauri-apps/plugin-notification";
+import type { IntensityPreset, SealNetAppConfig } from "./config";
+
+export type GpuBrand = "NVIDIA" | "AMD";
+export type MinerBackend = "rigel" | "teamredminer" | "bzminer";
+
+export interface GpuDevice {
+  id: string;
+  index: number;
+  brand: GpuBrand;
+  model: string;
+  vramGb: number;
+  driverVersion: string;
+  coreLoadPct: number;
+  vramLoadPct: number;
+  tempC: number;
+  powerWatts: number;
+  fanSpeedPct: number;
+  defaultTdpWatts?: number | null;
+  minPowerWatts?: number | null;
+  maxPowerWatts?: number | null;
+}
+
+export interface FriendlyMinerError {
+  code: string;
+  title: string;
+  description: string;
+  suggestion: string;
+}
+
+export interface MinerRuntimeStatus {
+  running: boolean;
+  pausedForGame: boolean;
+  detectedGameProcess: string | null;
+  backend: MinerBackend | null;
+  hashrateMh: number;
+  acceptedShares: number;
+  rejectedShares: number;
+  staleShares?: number;
+  lastShareKind?: "accepted" | "rejected" | "stale" | null;
+  uptimeSec: number;
+  commandPreview: string;
+  recentLogs: string[];
+  binaryAvailable: boolean;
+  isAdmin?: boolean;
+  nvmlPermissionNeeded?: boolean;
+  softwareDutyActive?: boolean;
+  powerMode?: IntensityPreset;
+  message?: string;
+  friendlyError?: FriendlyMinerError | null;
+}
+
+export interface MinerLaunchCommand {
+  backend: MinerBackend;
+  displayName: string;
+  binaryPath: string;
+  args: string[];
+  cliPreview: string;
+  powerMode: IntensityPreset;
+  defaultTdpWatts?: number;
+}
+
+export function filterDiscreteGpus(
+  gpus: GpuDevice[],
+  minVramGb = 3
+): GpuDevice[] {
+  return gpus.filter(
+    (g) =>
+      (g.brand === "NVIDIA" || g.brand === "AMD") &&
+      Number.isFinite(g.vramGb) &&
+      g.vramGb >= minVramGb
+  );
+}
+
+export function selectOptimalMinerBackend(
+  gpus: GpuDevice[],
+  minVramGb = 3
+): MinerBackend | null {
+  const discrete = filterDiscreteGpus(gpus, minVramGb);
+  if (discrete.length === 0) return null;
+
+  const hasNvidia = discrete.some((g) => g.brand === "NVIDIA");
+  const hasAmd = discrete.some((g) => g.brand === "AMD");
+
+  if (hasNvidia && hasAmd) return "bzminer";
+  if (hasNvidia) return "rigel";
+  if (hasAmd) return "teamredminer";
+  return null;
+}
+
+const BLOCKED_EXTRA_FLAG_NAMES = new Set([
+  "--api-bind",
+  "--api_listen",
+  "--http_address",
+  "--http_host",
+  "--http_listen",
+  "--http_port",
+  "--http_enabled",
+  "--on-crash",
+  "--script-on-crash",
+  "--script_on_crash",
+  "--watchdog-script",
+  "--exec",
+]);
+
+const STRATUM_URL_RE =
+  /^(?:stratum\+tcp|stratum\+ssl|stratum\+tls|stratum2\+tcp|tcp|ssl):\/\/[A-Za-z0-9.\-:]+(?::\d{1,5})?(?:\/[^\s"'`$&|;<>]*)?$/i;
+
+export function sanitizeStratumUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!STRATUM_URL_RE.test(trimmed)) {
+    throw new Error("Invalid Stratum pool URL format.");
+  }
+  return trimmed;
+}
+
+export function sanitizeExtraCliFlags(extraFlags?: string): string[] {
+  if (!extraFlags) return [];
+  const rawTokens = extraFlags
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+  const safe: string[] = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const token = rawTokens[i];
+    if (/[\0\r\n;|&`$><"'\\]/.test(token)) {
+      continue;
+    }
+    const eqIdx = token.indexOf("=");
+    const flagName = (eqIdx >= 0 ? token.slice(0, eqIdx) : token).toLowerCase();
+    if (BLOCKED_EXTRA_FLAG_NAMES.has(flagName)) {
+      if (eqIdx < 0 && i + 1 < rawTokens.length && !rawTokens[i + 1].startsWith("-")) {
+        i += 1;
+      }
+      continue;
+    }
+    if (token.includes("0.0.0.0")) {
+      continue;
+    }
+    safe.push(token);
+  }
+  return safe;
+}
+
+export function computeGpuPowerTargetWatts(
+  intensity: IntensityPreset,
+  gpu?: Pick<GpuDevice, "defaultTdpWatts" | "minPowerWatts" | "maxPowerWatts"> | null
+): number | undefined {
+  if (intensity === "max") return undefined;
+  const defaultTdp =
+    gpu?.defaultTdpWatts && gpu.defaultTdpWatts >= 60 ? gpu.defaultTdpWatts : 125;
+  const minWatts =
+    gpu?.minPowerWatts && gpu.minPowerWatts >= 40
+      ? gpu.minPowerWatts
+      : Math.round(defaultTdp * 0.55);
+  const maxWatts =
+    gpu?.maxPowerWatts && gpu.maxPowerWatts >= defaultTdp
+      ? gpu.maxPowerWatts
+      : defaultTdp;
+  const pct = intensity === "eco" ? 0.6 : 0.8;
+  const raw = Math.round(defaultTdp * pct);
+  return Math.max(Math.round(minWatts), Math.min(Math.round(maxWatts), raw));
+}
+
+export function buildMinerLaunchCommand(params: {
+  backend: MinerBackend;
+  walletAddress: string;
+  workerName: string;
+  stratumUrl: string;
+  intensity: IntensityPreset;
+  config: SealNetAppConfig;
+  gpu?: GpuDevice | null;
+  isWindows?: boolean;
+  extraFlags?: string;
+}): MinerLaunchCommand {
+  const {
+    backend,
+    walletAddress,
+    workerName,
+    stratumUrl,
+    intensity,
+    config,
+    gpu,
+    isWindows = true,
+    extraFlags,
+  } = params;
+
+  const cleanWorker =
+    workerName.trim().replace(/[^a-zA-Z0-9_-]/g, "") ||
+    config.miner.defaultWorkerName;
+  const safeStratumUrl = sanitizeStratumUrl(stratumUrl);
+  const userWorker = `${walletAddress.trim()}.${cleanWorker}`;
+  const customArgs = sanitizeExtraCliFlags(extraFlags);
+  const ecoPl = computeGpuPowerTargetWatts("eco", gpu) ?? 75;
+  const balancedPl = computeGpuPowerTargetWatts("balanced", gpu) ?? 100;
+  const defaultTdpWatts =
+    gpu?.defaultTdpWatts && gpu.defaultTdpWatts >= 60
+      ? gpu.defaultTdpWatts
+      : undefined;
+
+  if (backend === "rigel") {
+    const bin = isWindows
+      ? config.miner.binaries.rigel.windows
+      : config.miner.binaries.rigel.linux;
+    const baseArgs = [
+      "-a",
+      "kawpow",
+      "-o",
+      safeStratumUrl,
+      "-u",
+      userWorker,
+      "-p",
+      "x",
+    ];
+    // Eco (~60% TDP + 1150 MHz lock), Balanced (~80% TDP + 1450 MHz lock), Max (stock/unrestricted)
+    const intensityArgs =
+      intensity === "eco"
+        ? [
+            "--pl",
+            String(ecoPl),
+            "--lock-cclock",
+            "1150",
+            "--temp-limit",
+            "tc[60-70]",
+            "--dag-reset-mclock",
+            "off",
+            "--no-watchdog",
+            "--no-tui",
+            "--no-colour",
+            "--stats-interval",
+            "5",
+          ]
+        : intensity === "balanced"
+          ? [
+              "--pl",
+              String(balancedPl),
+              "--lock-cclock",
+              "1450",
+              "--temp-limit",
+              "tc[65-78]",
+              "--dag-reset-mclock",
+              "off",
+              "--no-watchdog",
+              "--no-tui",
+              "--no-colour",
+              "--stats-interval",
+              "5",
+            ]
+          : [
+              "--temp-limit",
+              "tc[70-85]",
+              "--dag-reset-mclock",
+              "off",
+              "--no-watchdog",
+              "--no-tui",
+              "--no-colour",
+              "--stats-interval",
+              "5",
+            ];
+
+    const apiArgs = [
+      "--api-bind",
+      `127.0.0.1:${config.miner.binaries.rigel.apiPort}`,
+    ];
+    return {
+      backend,
+      displayName: "Rigel (NVIDIA)",
+      binaryPath: bin,
+      args: [...baseArgs, ...intensityArgs, ...apiArgs, ...customArgs],
+      cliPreview: `rigel ${baseArgs.join(" ")}`,
+      powerMode: intensity,
+      defaultTdpWatts,
+    };
+  }
+
+  if (backend === "teamredminer") {
+    const bin = isWindows
+      ? config.miner.binaries.teamredminer.windows
+      : config.miner.binaries.teamredminer.linux;
+    const baseArgs = [
+      "-a",
+      "kawpow",
+      "-o",
+      safeStratumUrl,
+      "-u",
+      userWorker,
+      "-p",
+      "x",
+    ];
+    const intensityArgs =
+      intensity === "eco"
+        ? ["--prog_config=A384", "--kawpow_intensity=8", "--temp_limit=72"]
+        : intensity === "balanced"
+          ? ["--kawpow_intensity=12", "--temp_limit=80"]
+          : ["--kawpow_intensity=15", "--temp_limit=86"];
+
+    const apiArgs = [
+      `--api_listen=127.0.0.1:${config.miner.binaries.teamredminer.apiPort}`,
+    ];
+    return {
+      backend,
+      displayName: "TeamRedMiner (AMD)",
+      binaryPath: bin,
+      args: [...baseArgs, ...intensityArgs, ...apiArgs, ...customArgs],
+      cliPreview: `teamredminer ${baseArgs.join(" ")}`,
+      powerMode: intensity,
+      defaultTdpWatts,
+    };
+  }
+
+  // Mixed NVIDIA + AMD -> BzMiner
+  const bin = isWindows
+    ? config.miner.binaries.bzminer.windows
+    : config.miner.binaries.bzminer.linux;
+  const baseArgs = ["-a", "kawpow", "-w", userWorker, "-p", safeStratumUrl];
+  const intensityArgs =
+    intensity === "eco"
+      ? ["--oc_power_limit", String(ecoPl), "--intensity", "16", "--temp_stop", "73"]
+      : intensity === "balanced"
+        ? ["--oc_power_limit", String(balancedPl), "--intensity", "24", "--temp_stop", "82"]
+        : ["--intensity", "32", "--temp_stop", "88"];
+  const apiArgs = [
+    "--http_enabled",
+    "1",
+    "--http_address",
+    "127.0.0.1",
+    "--http_port",
+    String(config.miner.binaries.bzminer.apiPort),
+  ];
+
+  return {
+    backend: "bzminer",
+    displayName: "BzMiner (NVIDIA + AMD)",
+    binaryPath: bin,
+    args: [...baseArgs, ...intensityArgs, ...apiArgs, ...customArgs],
+    cliPreview: `bzminer ${baseArgs.join(" ")}`,
+    powerMode: intensity,
+    defaultTdpWatts,
+  };
+}
+
+export function translateFriendlyMinerError(
+  rawMessage?: string,
+  logs: string[] = []
+): FriendlyMinerError | null {
+  const combined = `${rawMessage || ""} ${logs.slice(-12).join(" ")}`.toLowerCase();
+  if (!combined.trim()) return null;
+
+  if (
+    combined.includes("virus") ||
+    combined.includes("potentially unwanted") ||
+    combined.includes("os error 225") ||
+    combined.includes("quarantine") ||
+    combined.includes("defender") ||
+    combined.includes("access is denied")
+  ) {
+    return {
+      code: "defender_blocked",
+      title: "Windows Security Blocked the Miner File",
+      description:
+        "Windows Defender quarantined or blocked the mining helper because GPU miners often trigger false positives.",
+      suggestion:
+        "Open Windows Security → Protection history, allow the SealNet miners folder, and click Start Mining again.",
+    };
+  }
+
+  if (
+    combined.includes("miner binary not found") ||
+    combined.includes("os error 2")
+  ) {
+    return {
+      code: "binary_missing",
+      title: "Miner Helper File Missing",
+      description:
+        "The mining binary was not found in the SealNet miners/ folder (or was removed by antivirus).",
+      suggestion:
+        "Ensure Rigel, TeamRedMiner, or BzMiner is inside the SealNet miners/ folder and excluded in Windows Security.",
+    };
+  }
+
+  if (
+    combined.includes("cuda error") ||
+    combined.includes("no cuda-capable device") ||
+    combined.includes("no cuda device") ||
+    combined.includes("cuda_error_out_of_memory") ||
+    combined.includes("out of memory") ||
+    combined.includes("driver version is insufficient") ||
+    combined.includes("insufficient driver") ||
+    combined.includes("opencl error") ||
+    combined.includes("failed to initialize nvml") ||
+    combined.includes("nvml error") ||
+    combined.includes("no usable gpu") ||
+    combined.includes("no supported devices")
+  ) {
+    return {
+      code: "gpu_driver",
+      title: "Graphics Driver Needs Attention",
+      description:
+        "Your graphics card driver could not allocate KAWPOW memory or needs a newer CUDA/OpenCL version.",
+      suggestion:
+        "Update your NVIDIA GeForce or AMD Adrenalin drivers, or switch GPU Mode to Eco while using other apps.",
+    };
+  }
+
+  if (
+    combined.includes("connection refused") ||
+    combined.includes("connection failed") ||
+    combined.includes("failed to connect") ||
+    combined.includes("unable to connect") ||
+    combined.includes("timed out") ||
+    combined.includes("socket closed") ||
+    combined.includes("socket error") ||
+    combined.includes("authorizing failed") ||
+    combined.includes("could not resolve")
+  ) {
+    return {
+      code: "stratum_connection",
+      title: "Cannot Reach Mining Pool Right Now",
+      description:
+        "Unable to maintain a connection to the SealNet mining pool right now.",
+      suggestion:
+        "Check your internet connection or verify the Stratum pool URL in Settings → Mining & Pool.",
+    };
+  }
+
+  if (
+    combined.includes("invalid value") ||
+    combined.includes("miner exited with status")
+  ) {
+    return {
+      code: "miner_config_error",
+      title: "Miner Engine Stopped Unexpectedly",
+      description:
+        "The GPU mining engine exited before hashing started. Check the console output below for details.",
+      suggestion:
+        "Reset any custom CLI flags in Settings → Mining & Pool or click Retry Start Mining.",
+    };
+  }
+
+  return null;
+}
+
+export async function detectSystemGpus(): Promise<{
+  gpus: GpuDevice[];
+  isNativeRuntime: boolean;
+}> {
+  if (isTauri()) {
+    const gpus = await invoke<GpuDevice[]>("detect_gpus");
+    return { gpus, isNativeRuntime: true };
+  }
+  return { gpus: [], isNativeRuntime: false };
+}
+
+export async function pollNativeTelemetry(): Promise<{
+  gpus: GpuDevice[];
+  miner: MinerRuntimeStatus | null;
+}> {
+  if (!isTauri()) {
+    return { gpus: [], miner: null };
+  }
+  const [gpus, miner] = await Promise.all([
+    invoke<GpuDevice[]>("poll_gpu_telemetry"),
+    invoke<MinerRuntimeStatus>("get_miner_status"),
+  ]);
+  return { gpus, miner };
+}
+
+export interface EnsureMinerResult {
+  ready: boolean;
+  binaryPath: string;
+  minersFolder: string;
+  downloadedNow: boolean;
+}
+
+export async function ensureNativeMinerBinary(
+  backend: MinerBackend,
+  rawPath: string
+): Promise<EnsureMinerResult | null> {
+  if (!isTauri()) return null;
+  return invoke<EnsureMinerResult>("ensure_miner_binary", {
+    backend,
+    rawPath,
+  });
+}
+
+export async function getNativeMinersFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string>("get_miners_folder").catch(() => null);
+}
+
+export async function startNativeMiner(params: {
+  launch: MinerLaunchCommand;
+  pauseWhileGaming: boolean;
+  gamingProcesses: string[];
+}): Promise<MinerRuntimeStatus> {
+  if (!isTauri()) {
+    throw new Error(
+      "Native miner spawning requires the SealNet Desktop Tauri runtime."
+    );
+  }
+  const ensured = await ensureNativeMinerBinary(
+    params.launch.backend,
+    params.launch.binaryPath
+  );
+  const resolvedPath = ensured?.binaryPath || params.launch.binaryPath;
+  return invoke<MinerRuntimeStatus>("start_miner", {
+    request: {
+      backend: params.launch.backend,
+      binaryPath: resolvedPath,
+      args: params.launch.args,
+      commandPreview: params.launch.cliPreview,
+      pauseWhileGaming: params.pauseWhileGaming,
+      gamingProcesses: params.gamingProcesses,
+      powerMode: params.launch.powerMode,
+      defaultTdpWatts: params.launch.defaultTdpWatts ?? null,
+    },
+  });
+}
+
+export async function restartAsAdminForPowerControl(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("restart_as_admin");
+}
+
+export async function stopNativeMiner(): Promise<MinerRuntimeStatus> {
+  if (!isTauri()) {
+    return {
+      running: false,
+      pausedForGame: false,
+      detectedGameProcess: null,
+      backend: null,
+      hashrateMh: 0,
+      acceptedShares: 0,
+      rejectedShares: 0,
+      staleShares: 0,
+      lastShareKind: null,
+      uptimeSec: 0,
+      commandPreview: "",
+      recentLogs: [],
+      binaryAvailable: false,
+    };
+  }
+  return invoke<MinerRuntimeStatus>("stop_miner");
+}
+
+export async function updateNativeGameGuard(params: {
+  pauseWhileGaming: boolean;
+  gamingProcesses: string[];
+}): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("set_game_guard", {
+    pauseWhileGaming: params.pauseWhileGaming,
+    gamingProcesses: params.gamingProcesses,
+  }).catch(() => undefined);
+}
+
+export async function syncCloseBehavior(
+  closeBehavior: "ask" | "tray" | "exit"
+): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("set_close_behavior", { closeBehavior }).catch(() => undefined);
+}
+
+export async function confirmHideToTray(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("confirm_hide_to_tray").catch(() => undefined);
+}
+
+export async function confirmFullExit(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("confirm_full_exit").catch(() => undefined);
+}
+
+export async function syncTrayLiveStatus(params: {
+  isMining: boolean;
+  isPaused: boolean;
+  hashrateMh: number;
+  balanceSlnt: number;
+}): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("update_tray_status", params).catch(() => undefined);
+}
+
+export async function notifyPoolPayout(
+  title: string,
+  body: string
+): Promise<void> {
+  if (isTauri()) {
+    try {
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        const perm = await requestPermission();
+        granted = perm === "granted";
+      }
+      if (granted) {
+        sendNotification({ title, body });
+      }
+    } catch {
+      // Ignore notification permission failure
+    }
+    return;
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
+    new Notification(title, { body });
+  }
+}

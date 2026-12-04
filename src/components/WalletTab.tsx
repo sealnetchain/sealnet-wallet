@@ -1,0 +1,1568 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Coins,
+  Copy,
+  Eye,
+  EyeOff,
+  HardDriveDownload,
+  History,
+  KeyRound,
+  Lock,
+  PlusCircle,
+  QrCode,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Trash2,
+  Unlock,
+  Upload,
+} from "lucide-react";
+import type { SealNetAppConfig } from "../lib/config";
+import {
+  clearEncryptedVault,
+  decryptWalletSecret,
+  encryptWalletSecret,
+  exportEncryptedBackupToFile,
+  persistEncryptedVault,
+  readEncryptedVault,
+  tryKeychainPassword,
+  type EncryptedVault,
+} from "../lib/crypto-vault";
+import {
+  broadcastSignedTransaction,
+  fetchWalletExplorerState,
+  openExternalUrl,
+  type WalletExplorerState,
+} from "../lib/explorer-api";
+import {
+  deriveWalletFromMnemonic,
+  deriveWalletFromWif,
+  generateMnemonic12,
+  isValidSealNetAddress,
+  normalizeMnemonic,
+  pickVerificationIndices,
+  validateMnemonicPhrase,
+  type DerivedWallet,
+} from "../lib/sealnet-network";
+import {
+  buildAndSignAssetTransaction,
+  buildAndSignSlntTransaction,
+  type SignedTransactionResult,
+} from "../lib/tx-builder";
+
+export interface ActiveWalletSession {
+  address: string;
+  wif: string;
+  kind: "mnemonic" | "wif";
+  secret: string;
+  derivationPath?: string;
+}
+
+interface WalletTabProps {
+  config: SealNetAppConfig;
+  activeWallet: ActiveWalletSession | null;
+  focusSection?: "all" | "send" | "receive" | "activity";
+  onWalletUnlocked: (wallet: ActiveWalletSession | null) => void;
+  onVaultChanged?: (vault: EncryptedVault | null) => void;
+  onExplorerStateChanged?: (state: WalletExplorerState | null) => void;
+}
+
+type OnboardingView = "choose" | "create-show" | "create-verify" | "import";
+type ImportMode = "mnemonic" | "wif";
+type FeeTier = "low" | "normal" | "fast";
+type WalletSubTab = "activity" | "send-receive" | "backup";
+
+function truncateAddressMiddle(address: string, head = 6, tail = 6): string {
+  if (address.length <= head + tail + 3) return address;
+  return `${address.slice(0, head)}...${address.slice(-tail)}`;
+}
+
+const FEE_TIERS: { id: FeeTier; label: string; satPerByte: number }[] = [
+  { id: "low", label: "Low", satPerByte: 1000 },
+  { id: "normal", label: "Normal (Recommended)", satPerByte: 2000 },
+  { id: "fast", label: "Fast", satPerByte: 5000 },
+];
+
+export function WalletTab({
+  config,
+  activeWallet,
+  focusSection = "all",
+  onWalletUnlocked,
+  onVaultChanged,
+  onExplorerStateChanged,
+}: WalletTabProps) {
+  const [storedVault, setStoredVault] = useState<EncryptedVault | null>(null);
+  const [checkingVault, setCheckingVault] = useState(true);
+
+  // Onboarding state
+  const [view, setView] = useState<OnboardingView>("choose");
+  const [draftMnemonic, setDraftMnemonic] = useState<string>("");
+  const [verifyIndices, setVerifyIndices] = useState<number[]>([]);
+  const [verifyInputs, setVerifyInputs] = useState<Record<number, string>>({});
+  const [createPassword, setCreatePassword] = useState("");
+  const [createPasswordConfirm, setCreatePasswordConfirm] = useState("");
+  const [rememberKeychain, setRememberKeychain] = useState(false);
+  const [copiedMnemonic, setCopiedMnemonic] = useState(false);
+
+  // Import state
+  const [importMode, setImportMode] = useState<ImportMode>("mnemonic");
+  const [importSecret, setImportSecret] = useState("");
+  const [importPassword, setImportPassword] = useState("");
+  const [importPasswordConfirm, setImportPasswordConfirm] = useState("");
+
+  // Unlock state
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Dashboard state
+  const [walletTab, setWalletTab] = useState<WalletSubTab>(() =>
+    focusSection === "send" || focusSection === "receive"
+      ? "send-receive"
+      : "activity"
+  );
+  const [explorerState, setExplorerState] = useState<WalletExplorerState | null>(
+    null
+  );
+  const [loadingExplorer, setLoadingExplorer] = useState(false);
+  const [copiedAddress, setCopiedAddress] = useState(false);
+  const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (focusSection === "send" || focusSection === "receive") {
+      setWalletTab("send-receive");
+    } else if (focusSection === "activity") {
+      setWalletTab("activity");
+    }
+  }, [focusSection]);
+
+  // Send Coins state
+  const [sendAsset, setSendAsset] = useState<"SLNT" | "SEALGOLD">("SLNT");
+  const [recipient, setRecipient] = useState("");
+  const [amountInput, setAmountInput] = useState("");
+  const [feeTier, setFeeTier] = useState<FeeTier>("normal");
+  const [signedTx, setSignedTx] = useState<SignedTransactionResult | null>(null);
+  const [txError, setTxError] = useState<string | null>(null);
+  const [broadcastBusy, setBroadcastBusy] = useState(false);
+  const [broadcastResult, setBroadcastResult] = useState<string | null>(null);
+
+  // Backup box
+  const [revealSecret, setRevealSecret] = useState(false);
+  const [usbExportMsg, setUsbExportMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const vault = await readEncryptedVault();
+      if (!active) return;
+      setStoredVault(vault);
+      onVaultChanged?.(vault);
+      if (vault && !activeWallet) {
+        const keychainSecret = await tryKeychainPassword(vault.address);
+        if (keychainSecret && active) {
+          try {
+            const plain = await decryptWalletSecret(vault, keychainSecret);
+            const derived =
+              plain.kind === "mnemonic"
+                ? deriveWalletFromMnemonic(plain.secret, plain.derivationPath)
+                : deriveWalletFromWif(plain.secret);
+            onWalletUnlocked({
+              address: derived.address,
+              wif: derived.wif,
+              kind: plain.kind,
+              secret: plain.secret,
+              derivationPath: derived.derivationPath,
+            });
+          } catch {
+            // Require manual password unlock
+          }
+        }
+      }
+      setCheckingVault(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeWallet, onWalletUnlocked, onVaultChanged]);
+
+  const refreshExplorer = useCallback(async () => {
+    if (!activeWallet) return;
+    setLoadingExplorer(true);
+    const data = await fetchWalletExplorerState(activeWallet.address, config);
+    setExplorerState(data);
+    onExplorerStateChanged?.(data);
+    setLoadingExplorer(false);
+  }, [activeWallet, config, onExplorerStateChanged]);
+
+  useEffect(() => {
+    if (!activeWallet) return;
+    void refreshExplorer();
+  }, [activeWallet, refreshExplorer]);
+
+  const draftWords = useMemo(
+    () => (draftMnemonic ? draftMnemonic.split(" ") : []),
+    [draftMnemonic]
+  );
+
+  const importPreviewWallet = useMemo<DerivedWallet | null>(() => {
+    const trimmed = importSecret.trim();
+    if (!trimmed) return null;
+    try {
+      if (importMode === "mnemonic") {
+        if (!validateMnemonicPhrase(trimmed)) return null;
+        return deriveWalletFromMnemonic(trimmed, config.network.derivationPath);
+      }
+      return deriveWalletFromWif(trimmed);
+    } catch {
+      return null;
+    }
+  }, [importMode, importSecret, config.network.derivationPath]);
+
+  function startNewWalletFlow() {
+    setAuthError(null);
+    const phrase = generateMnemonic12();
+    setDraftMnemonic(phrase);
+    setVerifyIndices(pickVerificationIndices(12, 3));
+    setVerifyInputs({});
+    setCreatePassword("");
+    setCreatePasswordConfirm("");
+    setCopiedMnemonic(false);
+    setView("create-show");
+  }
+
+  async function handleFinishCreateWallet(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+
+    for (const idx of verifyIndices) {
+      const typed = (verifyInputs[idx] || "").trim().toLowerCase();
+      if (typed !== draftWords[idx]) {
+        setAuthError(
+          `Word #${idx + 1} does not match your backup words. Please double-check.`
+        );
+        return;
+      }
+    }
+
+    if (createPassword.length < 6) {
+      setAuthError("Password must be at least 6 characters.");
+      return;
+    }
+    if (createPassword !== createPasswordConfirm) {
+      setAuthError("Passwords do not match.");
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const derived = deriveWalletFromMnemonic(
+        draftMnemonic,
+        config.network.derivationPath
+      );
+      const vault = await encryptWalletSecret(
+        {
+          kind: "mnemonic",
+          secret: draftMnemonic,
+          address: derived.address,
+          derivationPath: derived.derivationPath,
+        },
+        createPassword
+      );
+      await persistEncryptedVault(vault, rememberKeychain, createPassword);
+      setStoredVault(vault);
+      onVaultChanged?.(vault);
+      onWalletUnlocked({
+        address: derived.address,
+        wif: derived.wif,
+        kind: "mnemonic",
+        secret: draftMnemonic,
+        derivationPath: derived.derivationPath,
+      });
+      setDraftMnemonic("");
+      setView("choose");
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : "Could not create wallet."
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleImportWallet(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+
+    if (importPassword.length < 6) {
+      setAuthError("Password must be at least 6 characters.");
+      return;
+    }
+    if (importPassword !== importPasswordConfirm) {
+      setAuthError("Passwords do not match.");
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const normalized =
+        importMode === "mnemonic"
+          ? normalizeMnemonic(importSecret)
+          : importSecret.trim();
+      const derived =
+        importMode === "mnemonic"
+          ? deriveWalletFromMnemonic(normalized, config.network.derivationPath)
+          : deriveWalletFromWif(normalized);
+
+      const vault = await encryptWalletSecret(
+        {
+          kind: importMode,
+          secret: normalized,
+          address: derived.address,
+          derivationPath: derived.derivationPath,
+        },
+        importPassword
+      );
+      await persistEncryptedVault(vault, rememberKeychain, importPassword);
+      setStoredVault(vault);
+      onVaultChanged?.(vault);
+      onWalletUnlocked({
+        address: derived.address,
+        wif: derived.wif,
+        kind: importMode,
+        secret: normalized,
+        derivationPath: derived.derivationPath,
+      });
+      setImportSecret("");
+      setImportPassword("");
+      setImportPasswordConfirm("");
+      setView("choose");
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : "Could not import wallet."
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleUnlockVault(e: React.FormEvent) {
+    e.preventDefault();
+    if (!storedVault) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const plain = await decryptWalletSecret(storedVault, unlockPassword);
+      const derived =
+        plain.kind === "mnemonic"
+          ? deriveWalletFromMnemonic(plain.secret, plain.derivationPath)
+          : deriveWalletFromWif(plain.secret);
+      onWalletUnlocked({
+        address: derived.address,
+        wif: derived.wif,
+        kind: plain.kind,
+        secret: plain.secret,
+        derivationPath: derived.derivationPath,
+      });
+      setUnlockPassword("");
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Incorrect password.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleResetVault() {
+    await clearEncryptedVault(storedVault?.address || activeWallet?.address);
+    setStoredVault(null);
+    onVaultChanged?.(null);
+    onWalletUnlocked(null);
+    setExplorerState(null);
+    onExplorerStateChanged?.(null);
+    setView("choose");
+  }
+
+  async function handleExportUsbBackup() {
+    setUsbExportMsg(null);
+    const vaultToExport = storedVault || (await readEncryptedVault());
+    if (!vaultToExport) return;
+    try {
+      const res = await exportEncryptedBackupToFile(vaultToExport);
+      if (res.saved) {
+        setUsbExportMsg(
+          res.path
+            ? `Cold backup saved to: ${res.path}`
+            : "Encrypted backup exported successfully."
+        );
+      }
+    } catch (err) {
+      setUsbExportMsg(
+        err instanceof Error ? err.message : "Could not export backup."
+      );
+    }
+  }
+
+  function handlePrepareSend(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeWallet) return;
+    setTxError(null);
+    setBroadcastResult(null);
+    setSignedTx(null);
+
+    try {
+      const amount = Number(amountInput);
+      const feeRate =
+        FEE_TIERS.find((f) => f.id === feeTier)?.satPerByte ??
+        config.network.defaultFeeRateSatPerByte;
+      const utxos = explorerState?.utxos ?? [];
+
+      const built =
+        sendAsset === "SLNT"
+          ? buildAndSignSlntTransaction({
+              utxos,
+              fromAddress: activeWallet.address,
+              toAddress: recipient.trim(),
+              amountSlnt: amount,
+              wif: activeWallet.wif,
+              feeRateSatPerByte: feeRate,
+            })
+          : buildAndSignAssetTransaction({
+              utxos,
+              fromAddress: activeWallet.address,
+              toAddress: recipient.trim(),
+              assetName: config.network.secondaryAsset,
+              amountAsset: amount,
+              wif: activeWallet.wif,
+              feeRateSatPerByte: feeRate,
+            });
+      setSignedTx(built);
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error ? err.message : "Could not prepare transfer.";
+      if (rawMsg.toLowerCase().includes("no spendable")) {
+        setTxError(
+          `You don't have enough ${
+            sendAsset === "SLNT" ? "SLNT" : "SealGold"
+          } to send yet. Mine or receive coins first!`
+        );
+      } else {
+        setTxError(rawMsg);
+      }
+    }
+  }
+
+  async function handleConfirmBroadcast() {
+    if (!signedTx) return;
+    setBroadcastBusy(true);
+    setTxError(null);
+    try {
+      const res = await broadcastSignedTransaction(signedTx.rawHex, config);
+      setBroadcastResult(res.txid);
+      setSignedTx(null);
+      setAmountInput("");
+      setRecipient("");
+      void refreshExplorer();
+    } catch (err) {
+      setTxError(
+        err instanceof Error ? err.message : "Could not send right now."
+      );
+    } finally {
+      setBroadcastBusy(false);
+    }
+  }
+
+  async function copyText(text: string, setFlag: (v: boolean) => void) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFlag(true);
+      window.setTimeout(() => setFlag(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  }
+
+  if (checkingVault) {
+    return (
+      <div className="rounded-3xl border border-white/10 bg-[#0E261D]/80 p-10 text-center text-sm text-[#CBD5E1]">
+        Opening your wallet...
+      </div>
+    );
+  }
+
+  // 1. LOCKED VAULT SCREEN
+  if (!activeWallet && storedVault) {
+    return (
+      <div className="mx-auto max-w-xl rounded-3xl border border-[#D4AF37]/30 bg-[#0E261D]/90 p-6 backdrop-blur-xl sm:p-8">
+        <div className="flex items-center gap-3">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#194232] text-[#D4AF37]">
+            <Lock className="h-5 w-5" />
+          </div>
+          <div>
+            <h2 className="text-xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+              Unlock Your Wallet
+            </h2>
+            <p className="font-mono text-xs text-[#F3E5AB]">
+              {storedVault.address}
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleUnlockVault} className="mt-6 space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-[#CBD5E1]">
+              Wallet Password
+            </label>
+            <input
+              type="password"
+              required
+              value={unlockPassword}
+              onChange={(e) => setUnlockPassword(e.target.value)}
+              placeholder="Enter your password..."
+              className="mt-1.5 h-11 w-full rounded-xl border border-white/10 bg-[#081913] px-3.5 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+            />
+          </div>
+
+          {authError && (
+            <div className="flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <button
+              type="button"
+              onClick={handleResetVault}
+              className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#94A3B8] hover:text-red-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Switch / Reset Wallet</span>
+            </button>
+
+            <button
+              type="submit"
+              disabled={authBusy}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#D4AF37] px-6 py-2.5 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B] disabled:opacity-60"
+            >
+              <Unlock className="h-3.5 w-3.5" />
+              <span>{authBusy ? "Unlocking..." : "Unlock Wallet"}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  // 2. ONBOARDING (CREATE OR IMPORT)
+  if (!activeWallet) {
+    return (
+      <div className="space-y-6">
+        {view === "choose" && (
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            {/* Create New Wallet */}
+            <div className="flex flex-col justify-between rounded-3xl border border-[#D4AF37]/30 bg-gradient-to-b from-[#194232]/75 to-[#0E261D] p-7">
+              <div>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#D4AF37]/35 bg-[#194232] px-3 py-1 text-[11px] font-semibold text-[#F3E5AB]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#D4AF37]" />
+                  <span>Ready in 30 Seconds</span>
+                </span>
+                <h2 className="mt-4 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Create a New Wallet
+                </h2>
+                <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
+                  Get your own personal SealNet wallet address saved safely on
+                  this PC so you can start mining{" "}
+                  <strong className="text-[#10B981]">$SLNT</strong> and collect{" "}
+                  <strong className="text-[#F59E0B]">SEALGOLD</strong> rewards.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={startNewWalletFlow}
+                className="mt-7 inline-flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#F59E0B] px-6 text-sm font-extrabold text-[#081913] shadow-[0_0_24px_rgba(245,158,11,0.28)] transition-all hover:brightness-105"
+              >
+                <PlusCircle className="h-4 w-4" />
+                <span>Create My Wallet</span>
+              </button>
+            </div>
+
+            {/* Import Existing Wallet */}
+            <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#0E261D]/90 p-7">
+              <div>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#081913] px-3 py-1 text-[11px] font-semibold text-[#94A3B8]">
+                  <KeyRound className="h-3.5 w-3.5 text-[#10B981]" />
+                  <span>Already Have a Wallet?</span>
+                </span>
+                <h2 className="mt-4 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Restore Existing Wallet
+                </h2>
+                <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
+                  Bring back an existing SealNet wallet using your 12 or 24
+                  backup words, or a saved private key.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setView("import");
+                }}
+                className="mt-7 inline-flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#10B981]/40 bg-[#194232]/60 px-6 text-sm font-bold text-[#F8FAFC] transition-colors hover:bg-[#194232]"
+              >
+                <Upload className="h-4 w-4 text-[#10B981]" />
+                <span>Restore Saved Wallet</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === "create-show" && (
+          <div className="mx-auto max-w-2xl rounded-3xl border border-[#D4AF37]/30 bg-[#0E261D]/95 p-6 sm:p-8">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-[#D4AF37]">
+                  Step 1 of 2 · Save Your 12 Backup Words
+                </span>
+                <h2 className="mt-1 text-xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Write Down These 12 Words
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setView("choose")}
+                className="cursor-pointer text-xs text-[#94A3B8] hover:text-[#F8FAFC]"
+              >
+                Cancel
+              </button>
+            </div>
+
+            <p className="mt-2 text-xs leading-relaxed text-[#94A3B8]">
+              These 12 words let you recover your{" "}
+              <strong className="text-[#10B981]">$SLNT</strong> and{" "}
+              <strong className="text-[#F59E0B]">SEALGOLD</strong> if you ever
+              switch PCs. Keep them somewhere safe and private.
+            </p>
+
+            <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+              {draftWords.map((word, idx) => (
+                <div
+                  key={`${idx}-${word}`}
+                  className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#081913] px-3 py-2.5 font-mono text-xs"
+                >
+                  <span className="w-5 text-[#94A3B8]">{idx + 1}.</span>
+                  <span className="font-semibold text-[#F3E5AB]">{word}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => copyText(draftMnemonic, setCopiedMnemonic)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-[#081913] px-4 py-2 text-xs font-semibold text-[#CBD5E1] hover:text-[#F8FAFC]"
+              >
+                {copiedMnemonic ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-[#10B981]" />
+                    <span>Copied Words</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copy Words</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setView("create-verify");
+                }}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#D4AF37] px-6 py-2.5 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B]"
+              >
+                <span>I Saved Them — Next →</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === "create-verify" && (
+          <form
+            onSubmit={handleFinishCreateWallet}
+            className="mx-auto max-w-2xl rounded-3xl border border-[#D4AF37]/30 bg-[#0E261D]/95 p-6 sm:p-8"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <span className="text-sm font-bold uppercase tracking-wider text-[#10B981]">
+                  Step 2 of 2 · Confirm Backup &amp; Set Password
+                </span>
+                <h2 className="mt-1 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Quick Check (3 Words)
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setView("create-show")}
+                className="cursor-pointer text-sm text-[#94A3B8] hover:text-[#F8FAFC]"
+              >
+                ← Back
+              </button>
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+              {verifyIndices.map((idx) => (
+                <div key={idx}>
+                  <label className="block font-mono text-sm font-semibold text-[#F3E5AB]">
+                    Word #{idx + 1}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={verifyInputs[idx] || ""}
+                    onChange={(e) =>
+                      setVerifyInputs((prev) => ({
+                        ...prev,
+                        [idx]: e.target.value,
+                      }))
+                    }
+                    placeholder={`Word #${idx + 1}`}
+                    className="mt-1.5 h-11 w-full rounded-xl border border-white/10 bg-[#081913] px-3.5 font-mono text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-4 border-t border-white/10 pt-5 sm:grid-cols-2">
+              <div>
+                <label className="block text-sm font-semibold text-[#CBD5E1]">
+                  Create a Wallet Password (min 6 chars)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={createPassword}
+                  onChange={(e) => setCreatePassword(e.target.value)}
+                  placeholder="Protects your wallet on this PC"
+                  className="mt-1.5 h-11 w-full rounded-xl border border-white/10 bg-[#081913] px-3.5 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-semibold text-[#CBD5E1]">
+                  Confirm Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={createPasswordConfirm}
+                  onChange={(e) => setCreatePasswordConfirm(e.target.value)}
+                  placeholder="Re-enter password"
+                  className="mt-1.5 h-11 w-full rounded-xl border border-white/10 bg-[#081913] px-3.5 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <label className="mt-4 flex cursor-pointer items-center gap-2.5 text-sm text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={rememberKeychain}
+                onChange={(e) => setRememberKeychain(e.target.checked)}
+                className="h-4 w-4 accent-[#10B981]"
+              />
+              <span>Keep me signed in on this Windows/Linux user account</span>
+            </label>
+
+            {authError && (
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <div className="mt-6 flex justify-end">
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#10B981] px-7 py-3 text-sm font-extrabold text-[#081913] hover:bg-[#34D399] disabled:opacity-60"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>
+                  {authBusy ? "Saving Wallet..." : "Finish & Open My Wallet"}
+                </span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {view === "import" && (
+          <form
+            onSubmit={handleImportWallet}
+            className="mx-auto max-w-2xl rounded-3xl border border-white/15 bg-[#0E261D]/95 p-6 sm:p-8"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                Restore Existing Wallet
+              </h2>
+              <button
+                type="button"
+                onClick={() => setView("choose")}
+                className="cursor-pointer text-xs text-[#94A3B8] hover:text-[#F8FAFC]"
+              >
+                ← Back
+              </button>
+            </div>
+
+            <div className="mt-4 inline-flex rounded-full border border-white/10 bg-[#081913] p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMode("mnemonic");
+                  setImportSecret("");
+                }}
+                className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-semibold ${
+                  importMode === "mnemonic"
+                    ? "bg-[#194232] text-[#F3E5AB]"
+                    : "text-[#94A3B8]"
+                }`}
+              >
+                12 / 24 Backup Words
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMode("wif");
+                  setImportSecret("");
+                }}
+                className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-semibold ${
+                  importMode === "wif"
+                    ? "bg-[#194232] text-[#F3E5AB]"
+                    : "text-[#94A3B8]"
+                }`}
+              >
+                Private Key (WIF)
+              </button>
+            </div>
+
+            <div className="mt-4">
+              <label className="block text-xs font-semibold text-[#CBD5E1]">
+                {importMode === "mnemonic"
+                  ? "Enter your 12 or 24 backup words separated by spaces"
+                  : "Paste your SealNet private key (WIF)"}
+              </label>
+              <textarea
+                rows={importMode === "mnemonic" ? 3 : 2}
+                required
+                spellCheck={false}
+                value={importSecret}
+                onChange={(e) => setImportSecret(e.target.value)}
+                placeholder={
+                  importMode === "mnemonic"
+                    ? "word1 word2 word3 ... word12"
+                    : "L... or K..."
+                }
+                className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#081913] p-3 font-mono text-xs text-[#F3E5AB] focus:border-[#D4AF37] focus:outline-none"
+              />
+            </div>
+
+            {importPreviewWallet && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#10B981]/30 bg-[#10B981]/10 px-3.5 py-2 text-xs text-[#10B981]">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  Wallet found:{" "}
+                  <code className="font-mono font-bold">
+                    {importPreviewWallet.address}
+                  </code>
+                </span>
+              </div>
+            )}
+
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#CBD5E1]">
+                  Wallet Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={importPassword}
+                  onChange={(e) => setImportPassword(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#CBD5E1]">
+                  Confirm Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={importPasswordConfirm}
+                  onChange={(e) => setImportPasswordConfirm(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {authError && (
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <div className="mt-6 flex justify-end">
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#D4AF37] px-6 py-2.5 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B] disabled:opacity-60"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{authBusy ? "Restoring..." : "Restore Wallet"}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    );
+  }
+
+  // 3. UNLOCKED WALLET VIEW (Top Summary Strip + Clean 3-Tab Switcher)
+  const slntBal = explorerState?.balanceSlnt ?? 0;
+  const sealgoldBal = explorerState?.sealgoldBalance ?? 0;
+  const explorerRootUrl = config.endpoints.explorerBaseUrl.replace(/\/+$/, "");
+  const buildExplorerQueryUrl = (query: string) =>
+    `${explorerRootUrl}/?q=${encodeURIComponent(query)}`;
+
+  async function handleCopyTxId(txid: string) {
+    try {
+      await navigator.clipboard.writeText(txid);
+      setCopiedTxId(txid);
+      window.setTimeout(() => {
+        setCopiedTxId((cur) => (cur === txid ? null : cur));
+      }, 2000);
+    } catch {
+      // Clipboard blocked
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Top Compact Treasury Summary Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-[#D4AF37]/25 bg-gradient-to-r from-[#194232]/75 via-[#0E261D] to-[#0B1D16] px-5 py-4">
+        <div className="flex flex-wrap items-center gap-6">
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">
+              SLNT Balance
+            </div>
+            <div className="font-mono text-2xl font-black text-[#F8FAFC] tabular-nums">
+              {slntBal.toLocaleString("en-US", {
+                minimumFractionDigits: 4,
+                maximumFractionDigits: 8,
+              })}{" "}
+              <span className="text-xs font-bold text-[#10B981]">SLNT</span>
+            </div>
+          </div>
+
+          <div className="hidden h-9 w-px bg-white/10 sm:block" />
+
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">
+              SealGold Rewards
+            </div>
+            <div className="font-mono text-2xl font-black text-[#F3E5AB] tabular-nums">
+              {sealgoldBal.toLocaleString("en-US", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 8,
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-[#10B981]/25 bg-[#10B981]/10 px-3 py-1 text-[11px] font-medium text-[#10B981]">
+            <span
+              className={`h-1.5 w-1.5 rounded-full bg-[#10B981] ${
+                loadingExplorer ? "animate-ping" : ""
+              }`}
+            />
+            <span>
+              {loadingExplorer
+                ? "Wallet Ready · Syncing..."
+                : "Wallet Ready · Live Sync Active"}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => copyText(activeWallet.address, setCopiedAddress)}
+            title={activeWallet.address}
+            className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#D4AF37]/35 bg-[#081913] px-3.5 py-1.5 font-mono text-xs font-bold text-[#F3E5AB] transition-colors hover:border-[#D4AF37]"
+          >
+            <span>
+              {copiedAddress
+                ? "Copied!"
+                : truncateAddressMiddle(activeWallet.address)}
+            </span>
+            {copiedAddress ? (
+              <Check className="h-3.5 w-3.5 text-[#10B981]" />
+            ) : (
+              <Copy className="h-3.5 w-3.5 text-[#D4AF37]" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void refreshExplorer()}
+            disabled={loadingExplorer}
+            title="Refresh live balance & activity"
+            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-[#081913] text-[#CBD5E1] transition-colors hover:border-[#10B981]/50 hover:text-[#10B981] disabled:opacity-60"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loadingExplorer ? "animate-spin" : ""}`}
+            />
+          </button>
+        </div>
+      </div>
+
+      {/* Clean 3-Tab Switcher */}
+      <div
+        role="tablist"
+        aria-label="Wallet Sections"
+        className="inline-flex flex-wrap items-center gap-1.5 rounded-2xl border border-white/10 bg-[#081913]/90 p-1.5"
+      >
+        {(
+          [
+            { id: "activity", label: "Activity", icon: History },
+            { id: "send-receive", label: "Send & Receive", icon: Send },
+            { id: "backup", label: "Backup & Security", icon: ShieldCheck },
+          ] as const
+        ).map((tabItem) => {
+          const Icon = tabItem.icon;
+          const active = walletTab === tabItem.id;
+          return (
+            <button
+              key={tabItem.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setWalletTab(tabItem.id)}
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
+                active
+                  ? "bg-[#D4AF37] text-[#081913]"
+                  : "text-[#CBD5E1] hover:bg-[#194232]/50 hover:text-[#F8FAFC]"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{tabItem.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: ACTIVITY (Default) */}
+      {walletTab === "activity" && (
+        <div className="rounded-3xl border border-white/10 bg-[#0E261D]/90 p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Coins className="h-4 w-4 text-[#10B981]" />
+              <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                Recent Transactions &amp; Explorer
+              </h3>
+            </div>
+
+            <a
+              href={explorerRootUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalUrl(explorerRootUrl);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#194232]/70 px-4 py-1.5 text-xs font-bold text-[#F3E5AB] transition-colors hover:bg-[#194232]"
+            >
+              <span>Open Block Explorer</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[#D4AF37]" />
+            </a>
+          </div>
+
+          <div className="mt-4 space-y-2.5">
+            {!explorerState || explorerState.transactions.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-white/10 bg-[#081913] p-8 text-center text-xs text-[#94A3B8]">
+                {loadingExplorer
+                  ? "Checking your recent activity..."
+                  : "No transfers yet. Start mining on your Dashboard to earn your first SLNT coins!"}
+              </div>
+            ) : (
+              explorerState.transactions.slice(0, 12).map((tx) => {
+                const txUrl = buildExplorerQueryUrl(tx.txid);
+                const formattedTime = tx.time
+                  ? new Date(tx.time * 1000).toLocaleString()
+                  : "Recent";
+                return (
+                  <div
+                    key={tx.txid}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-[#081913] px-4 py-3 text-xs transition-colors hover:border-[#D4AF37]/30"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-[#F8FAFC]">
+                          {tx.kind || "Transfer"}
+                        </span>
+                        <span className="text-[11px] text-[#94A3B8]">
+                          {formattedTime}
+                        </span>
+                      </div>
+
+                      <div className="mt-1 flex items-center gap-2">
+                        <a
+                          href={txUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            void openExternalUrl(txUrl);
+                          }}
+                          title="Open SealNet Block Explorer"
+                          className="inline-flex min-w-0 items-center gap-1 font-mono text-[11px] text-[#CBD5E1] hover:text-[#D4AF37] hover:underline"
+                        >
+                          <span className="truncate">{tx.txid}</span>
+                          <ArrowUpRight className="h-3 w-3 shrink-0 text-[#D4AF37]" />
+                        </a>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyTxId(tx.txid)}
+                          title="Copy transaction hash"
+                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-white/10 bg-[#0E261D] px-2 py-0.5 text-[10px] font-semibold text-[#94A3B8] hover:text-[#F8FAFC]"
+                        >
+                          {copiedTxId === tx.txid ? (
+                            <>
+                              <Check className="h-2.5 w-2.5 text-[#10B981]" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-2.5 w-2.5" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0 text-right font-mono">
+                      {tx.slntDelta !== undefined && (
+                        <div
+                          className={`text-sm font-extrabold ${
+                            tx.slntDelta >= 0
+                              ? "text-[#10B981]"
+                              : "text-[#F59E0B]"
+                          }`}
+                        >
+                          {tx.slntDelta >= 0 ? "+" : ""}
+                          {tx.slntDelta.toFixed(4)} SLNT
+                        </div>
+                      )}
+                      <div className="text-[11px] text-[#94A3B8]">
+                        {(tx.confirmations ?? 0) > 0
+                          ? `Confirmed (${tx.confirmations})`
+                          : "Pending"}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: SEND & RECEIVE (Side-by-Side) */}
+      {walletTab === "send-receive" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Left: Send Coins */}
+          <div className="rounded-3xl border border-white/10 bg-[#0E261D]/90 p-6 lg:col-span-6">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Send className="h-4 w-4 text-[#F59E0B]" />
+                <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Send Coins
+                </h3>
+              </div>
+              <div className="inline-flex rounded-full border border-white/10 bg-[#081913] p-0.5 text-xs">
+                {(["SLNT", "SEALGOLD"] as const).map((asset) => (
+                  <button
+                    key={asset}
+                    type="button"
+                    onClick={() => {
+                      setSendAsset(asset);
+                      setSignedTx(null);
+                      setTxError(null);
+                    }}
+                    className={`cursor-pointer rounded-full px-3 py-1 font-semibold ${
+                      sendAsset === asset
+                        ? asset === "SLNT"
+                          ? "bg-[#10B981] text-[#081913]"
+                          : "bg-[#F59E0B] text-[#081913]"
+                        : "text-[#94A3B8]"
+                    }`}
+                  >
+                    {asset === "SLNT" ? "SLNT" : "SealGold"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={handlePrepareSend} className="mt-4 space-y-4">
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-[#CBD5E1]">
+                    Send To (SealNet Address)
+                  </label>
+                  {recipient.trim() && (
+                    <span
+                      className={`text-[11px] font-medium ${
+                        isValidSealNetAddress(recipient)
+                          ? "text-[#10B981]"
+                          : "text-[#F59E0B]"
+                      }`}
+                    >
+                      {isValidSealNetAddress(recipient)
+                        ? "Valid address"
+                        : "Must start with 'S'"}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  required
+                  spellCheck={false}
+                  value={recipient}
+                  onChange={(e) => setRecipient(e.target.value)}
+                  placeholder="Paste S... wallet address"
+                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-[#CBD5E1]">
+                    Amount ({sendAsset === "SLNT" ? "SLNT" : "SealGold"})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAmountInput(
+                        String(
+                          sendAsset === "SLNT"
+                            ? Math.max(0, Number((slntBal - 0.01).toFixed(8)))
+                            : sealgoldBal
+                        )
+                      )
+                    }
+                    className="cursor-pointer text-[11px] font-semibold text-[#10B981] hover:underline"
+                  >
+                    Send Max
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  step="0.00000001"
+                  min="0.00000001"
+                  required
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="0.00"
+                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <span className="block text-xs font-semibold text-[#CBD5E1]">
+                  Network Fee
+                </span>
+                <div className="mt-1.5 grid grid-cols-3 gap-2">
+                  {FEE_TIERS.map((tier) => (
+                    <button
+                      key={tier.id}
+                      type="button"
+                      onClick={() => setFeeTier(tier.id)}
+                      className={`cursor-pointer rounded-xl border px-2.5 py-2 text-center text-[11px] font-semibold transition-colors ${
+                        feeTier === tier.id
+                          ? "border-[#10B981] bg-[#10B981]/15 text-[#10B981]"
+                          : "border-white/10 bg-[#081913] text-[#94A3B8] hover:text-[#F8FAFC]"
+                      }`}
+                    >
+                      {tier.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-xs font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B]"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>
+                  {sendAsset === "SLNT" ? "Send SLNT" : "Send SealGold"}
+                </span>
+              </button>
+            </form>
+
+            {txError && (
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#F3E5AB]">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+                <span>{txError}</span>
+              </div>
+            )}
+
+            {signedTx && (
+              <div className="mt-4 space-y-3 rounded-2xl border border-[#10B981]/30 bg-[#081913] p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#10B981]">
+                    Confirm Transfer
+                  </span>
+                  <span className="text-[#94A3B8]">
+                    Fee: {signedTx.feeSlnt.toFixed(6)} SLNT
+                  </span>
+                </div>
+                <div className="text-xs text-[#CBD5E1]">
+                  Sending{" "}
+                  <strong className="text-[#F8FAFC]">
+                    {signedTx.amountSent}{" "}
+                    {signedTx.asset === "SLNT" ? "SLNT" : "SealGold"}
+                  </strong>{" "}
+                  to{" "}
+                  <code className="font-mono text-[#F3E5AB]">
+                    {signedTx.toAddress.slice(0, 10)}...
+                    {signedTx.toAddress.slice(-6)}
+                  </code>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSignedTx(null)}
+                    className="cursor-pointer rounded-full border border-white/10 px-4 py-1.5 text-xs text-[#94A3B8] hover:text-[#F8FAFC]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={broadcastBusy}
+                    onClick={() => void handleConfirmBroadcast()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#10B981] px-5 py-1.5 text-xs font-bold text-[#081913] hover:bg-[#34D399] disabled:opacity-60"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>
+                      {broadcastBusy ? "Sending..." : "Confirm & Send"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {broadcastResult && (
+              <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3.5 py-2.5 text-xs text-[#10B981]">
+                <span className="truncate font-medium">
+                  Transfer sent! ID: {broadcastResult.slice(0, 14)}...
+                </span>
+                <a
+                  href={buildExplorerQueryUrl(broadcastResult)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void openExternalUrl(
+                      buildExplorerQueryUrl(broadcastResult)
+                    );
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 font-semibold hover:underline"
+                >
+                  <span>Explorer</span>
+                  <ArrowUpRight className="h-3 w-3" />
+                </a>
+              </div>
+            )}
+          </div>
+
+          {/* Right: Receive QR Code & Full Address */}
+          <div className="flex flex-col justify-between rounded-3xl border border-[#D4AF37]/25 bg-gradient-to-br from-[#194232]/70 via-[#0E261D] to-[#0B1D16] p-6 lg:col-span-6">
+            <div>
+              <div className="flex items-center gap-2">
+                <QrCode className="h-4 w-4 text-[#D4AF37]" />
+                <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Receive SLNT &amp; SealGold
+                </h3>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-[#CBD5E1]/85">
+                Scan this QR code or share your SealNet S-address below to receive coins or pool mining payouts.
+              </p>
+
+              <div className="mt-6 flex justify-center">
+                <div className="rounded-3xl border border-[#D4AF37]/35 bg-white p-4 shadow-xl">
+                  <QRCodeSVG
+                    value={`sealnet:${activeWallet.address}`}
+                    size={168}
+                    bgColor="#FFFFFF"
+                    fgColor="#081913"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-6 space-y-3">
+              <div className="rounded-xl border border-white/10 bg-[#081913] p-3.5">
+                <div className="text-[11px] font-semibold text-[#94A3B8]">
+                  Full SealNet Address
+                </div>
+                <div className="mt-1 break-all font-mono text-xs font-semibold text-[#F3E5AB]">
+                  {activeWallet.address}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => copyText(activeWallet.address, setCopiedAddress)}
+                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-xs font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B]"
+              >
+                {copiedAddress ? (
+                  <>
+                    <Check className="h-4 w-4" />
+                    <span>Address Copied!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" />
+                    <span>Copy Full Address</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: BACKUP & SECURITY */}
+      {walletTab === "backup" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Encrypted USB / File Cold Backup */}
+          <div className="flex flex-col justify-between rounded-3xl border border-[#D4AF37]/25 bg-[#0E261D]/90 p-6 lg:col-span-6">
+            <div>
+              <div className="flex items-center gap-2">
+                <HardDriveDownload className="h-4 w-4 text-[#D4AF37]" />
+                <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                  Encrypted Cold Backup
+                </h3>
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]/90">
+                Save your password-encrypted SealNet vault file directly onto a USB drive or external backup folder. Even if this PC stops working, you can restore your funds cleanly with your password.
+              </p>
+
+              {usbExportMsg && (
+                <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3.5 py-2.5 text-xs text-[#10B981]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span className="break-all">{usbExportMsg}</span>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleExportUsbBackup()}
+              className="mt-6 inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#D4AF37]/45 bg-[#194232] px-5 text-xs font-extrabold text-[#F3E5AB] transition-colors hover:bg-[#1f523e]"
+            >
+              <HardDriveDownload className="h-4 w-4 text-[#D4AF37]" />
+              <span>Export Encrypted Backup to USB / File</span>
+            </button>
+          </div>
+
+          {/* Recovery Words & Wallet Lock */}
+          <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#0E261D]/90 p-6 lg:col-span-6">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 text-[#D4AF37]" />
+                  <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                    Recovery{" "}
+                    {activeWallet.kind === "mnemonic"
+                      ? "12 Words"
+                      : "Private Key"}
+                  </h3>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setRevealSecret((r) => !r)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-1 text-xs font-semibold text-[#10B981] hover:bg-[#10B981]/20"
+                >
+                  {revealSecret ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5" />
+                      <span>Hide</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>Reveal</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]/85">
+                Never share your recovery secret with anyone or type it into websites.
+              </p>
+
+              <div className="mt-4 rounded-2xl border border-white/10 bg-[#081913] p-4 font-mono text-xs text-[#F3E5AB]">
+                {revealSecret ? (
+                  <span className="break-all leading-relaxed">
+                    {activeWallet.secret}
+                  </span>
+                ) : (
+                  <span className="text-[#94A3B8]">
+                    •••• •••• •••• •••• (Hidden for privacy — click Reveal above)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+              <button
+                type="button"
+                onClick={() => onWalletUnlocked(null)}
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-full border border-white/15 bg-[#081913] px-4 text-xs font-bold text-[#F8FAFC] transition-colors hover:border-[#D4AF37]/40"
+              >
+                <Lock className="h-3.5 w-3.5 text-[#D4AF37]" />
+                <span>Lock Wallet</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleResetVault}
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-red-400/25 bg-red-500/10 px-4 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Remove From PC</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,17 @@
+node_modules/
+dist/
+src-tauri/target/
+.env*
+!.env.example
+*.local
+.DS_Store
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+*.keystore
+*.sealbackup
+*.sealnet-backup.json
+encrypted_vault.json
+miners/
+SealNet-Desktop-*.exe
+*.exe

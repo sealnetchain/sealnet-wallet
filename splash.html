@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SealNet Desktop</title>
+  </head>
+  <body>
+    <div class="splash-shell">
+      <div class="logo-wrap">
+        <img
+          src="/seal_net_logo.png"
+          alt="SealNet"
+          class="logo-img"
+          draggable="false"
+        />
+      </div>
+
+      <h1 class="brand-title">SealNet Desktop</h1>
+
+      <div class="progress-track" aria-hidden="true">
+        <div id="splash-progress" class="progress-bar"></div>
+      </div>
+
+      <div id="splash-status" class="status-text">
+        Loading non-custodial wallet...
+      </div>
+    </div>
+
+    <script type="module" src="/src/splash.ts"></script>
+  </body>
+</html>
