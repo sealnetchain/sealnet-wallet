@@ -8,6 +8,8 @@ Official **100% non-custodial wallet** and **1-click KAWPOW GPU mining cockpit**
 
 Built with Tauri v2, Rust, and React, SealNet Cockpit enables everyday PC and gaming GPU owners to secure their keys locally, monitor live blockchain telemetry, and mine `$SLNT` on the official SealNet Mainnet without command-line configuration.
 
+![SealNet Wallet & Cockpit](public/miner-screen.png)
+
 ---
 
 ## Download (Windows 10/11 64-bit)
