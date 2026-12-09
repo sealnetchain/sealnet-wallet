@@ -174,12 +174,22 @@ pub struct FriendlyMinerError {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MinerDeviceTelemetry {
+    pub index: usize,
+    pub hashrate_mh: f64,
+    pub temp_c: f64,
+    pub power_watts: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MinerRuntimeStatus {
     pub running: bool,
     pub paused_for_game: bool,
     pub detected_game_process: Option<String>,
     pub backend: Option<String>,
     pub hashrate_mh: f64,
+    pub devices: Vec<MinerDeviceTelemetry>,
     pub accepted_shares: u64,
     pub rejected_shares: u64,
     pub stale_shares: u64,
@@ -209,11 +219,13 @@ pub struct MinerInner {
     pub pause_while_gaming: bool,
     pub gaming_processes: Vec<String>,
     pub hashrate_mh: f64,
+    pub devices: Vec<MinerDeviceTelemetry>,
     pub accepted_shares: u64,
     pub rejected_shares: u64,
     pub stale_shares: u64,
     pub last_share_kind: Option<String>,
     pub started_at: Option<Instant>,
+    pub last_game_check_at: Option<Instant>,
     pub logs: VecDeque<String>,
     pub binary_available: bool,
     pub nvml_permission_needed: bool,
@@ -324,9 +336,7 @@ fn translate_miner_error(raw: &str, logs: &VecDeque<String>) -> Option<FriendlyM
 fn resolve_binary_path(app: &AppHandle, raw_path: &str, backend: &str) -> Result<PathBuf, String> {
     let valid_backend = validate_backend(backend)?;
     resolve_existing_miner_binary(app, raw_path, valid_backend).ok_or_else(|| {
-        format!(
-            "Miner binary for '{valid_backend}' was not found in the SealNet miners folder."
-        )
+        format!("Miner binary for '{valid_backend}' was not found in the SealNet miners folder.")
     })
 }
 
@@ -344,11 +354,16 @@ fn validate_miner_args(args: &[String]) -> Result<Vec<String>, String> {
             .chars()
             .any(|c| c.is_control() || matches!(c, ';' | '&' | '|' | '`' | '$' | '>' | '<'))
         {
-            return Err("Rejected miner CLI argument containing unsafe shell characters.".to_string());
+            return Err(
+                "Rejected miner CLI argument containing unsafe shell characters.".to_string(),
+            );
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower == "0.0.0.0" || lower.contains("0.0.0.0:") {
-            return Err("Binding miner telemetry API to 0.0.0.0 is prohibited; only 127.0.0.1 is allowed.".to_string());
+            return Err(
+                "Binding miner telemetry API to 0.0.0.0 is prohibited; only 127.0.0.1 is allowed."
+                    .to_string(),
+            );
         }
         if lower == "--on-crash"
             || lower.starts_with("--on-crash=")
@@ -386,7 +401,9 @@ fn validate_miner_args(args: &[String]) -> Result<Vec<String>, String> {
                     || v_lower == "localhost"
                     || v_lower.starts_with("localhost:"))
                 {
-                    return Err("Local miner telemetry API must bind exclusively to 127.0.0.1.".to_string());
+                    return Err(
+                        "Local miner telemetry API must bind exclusively to 127.0.0.1.".to_string(),
+                    );
                 }
             }
         }
@@ -443,7 +460,9 @@ fn parse_miner_log_line(inner: &mut MinerInner, line: &str) {
         inner.pending_pool_error = None;
         inner.friendly_error = None;
     }
-    if (lower.contains("connected") && !lower.contains("connecting") && !lower.contains("disconnected"))
+    if (lower.contains("connected")
+        && !lower.contains("connecting")
+        && !lower.contains("disconnected"))
         || lower.contains("authorized")
         || lower.contains("extranonce")
         || lower.contains("new job")
@@ -471,7 +490,9 @@ fn parse_miner_log_line(inner: &mut MinerInner, line: &str) {
     if (lower.contains("failed to set power limit")
         || lower.contains("failed to set locked core")
         || lower.contains("requires administrator"))
-        && (lower.contains("nopermission") || lower.contains("permission") || lower.contains("administrator"))
+        && (lower.contains("nopermission")
+            || lower.contains("permission")
+            || lower.contains("administrator"))
     {
         inner.nvml_permission_needed = true;
     }
@@ -529,11 +550,11 @@ fn spawn_duty_cycle_controller(inner_arc: &Arc<Mutex<MinerInner>>, pid: u32, gen
                     if ready && needs_throttle {
                         guard.software_duty_active = true;
                         let (a, p) = if mode == "eco" {
-                            // Eco: ~30% effort on 1.33s coprime cycle (avoids 2s UI poll phase-lock)
-                            (400, 930)
+                            // Eco: ~40% effort
+                            (400, 600)
                         } else {
-                            // Balanced: ~60% effort on 1.33s coprime cycle
-                            (800, 530)
+                            // Balanced: ~85% effort
+                            (850, 150)
                         };
                         (false, true, a, p)
                     } else {
@@ -552,10 +573,12 @@ fn spawn_duty_cycle_controller(inner_arc: &Arc<Mutex<MinerInner>>, pid: u32, gen
             }
 
             // Active burst window
-            let active_steps = (active_ms / 200).max(1);
+            let mut active_elapsed = 0u64;
             let mut aborted = false;
-            for _ in 0..active_steps {
-                thread::sleep(std::time::Duration::from_millis(200));
+            while active_elapsed < active_ms {
+                let step = (active_ms - active_elapsed).min(150);
+                thread::sleep(std::time::Duration::from_millis(step));
+                active_elapsed += step;
                 if let Ok(guard) = shared.lock() {
                     let mode = guard
                         .active_request
@@ -715,6 +738,7 @@ pub fn kill_child(inner: &mut MinerInner) {
         inner.job = None;
     }
     inner.hashrate_mh = 0.0;
+    inner.devices.clear();
 }
 
 pub fn shutdown_miner_sync(state: &MinerManagerState) {
@@ -755,6 +779,7 @@ fn build_status(inner: &mut MinerInner) -> MinerRuntimeStatus {
                 inner.job = None;
             }
             inner.hashrate_mh = 0.0;
+            inner.devices.clear();
             if inner.user_wants_mining && !inner.paused_for_game {
                 inner.user_wants_mining = false;
                 let msg = format!("Miner exited with status {exit}");
@@ -772,8 +797,14 @@ fn build_status(inner: &mut MinerInner) -> MinerRuntimeStatus {
         inner.first_pool_error_at = None;
         inner.pending_pool_error = None;
         inner.friendly_error = None;
-    } else if running && !inner.stratum_connected && inner.accepted_shares == 0 && inner.hashrate_mh <= 0.0 {
-        if let (Some(err_at), Some(ref pending)) = (inner.first_pool_error_at, inner.pending_pool_error.clone()) {
+    } else if running
+        && !inner.stratum_connected
+        && inner.accepted_shares == 0
+        && inner.hashrate_mh <= 0.0
+    {
+        if let (Some(err_at), Some(ref pending)) =
+            (inner.first_pool_error_at, inner.pending_pool_error.clone())
+        {
             if err_at.elapsed().as_secs() > 15 {
                 inner.friendly_error = Some(pending.clone());
             }
@@ -791,6 +822,7 @@ fn build_status(inner: &mut MinerInner) -> MinerRuntimeStatus {
         detected_game_process: inner.detected_game_process.clone(),
         backend: inner.active_request.as_ref().map(|r| r.backend.clone()),
         hashrate_mh: inner.hashrate_mh,
+        devices: inner.devices.clone(),
         accepted_shares: inner.accepted_shares,
         rejected_shares: inner.rejected_shares,
         stale_shares: inner.stale_shares,
@@ -822,7 +854,8 @@ pub fn restart_as_admin(app: AppHandle, state: State<'_, MinerManagerState>) -> 
 
     #[cfg(target_os = "windows")]
     {
-        let exe = std::env::current_exe().map_err(|e| format!("Failed to locate executable: {e}"))?;
+        let exe =
+            std::env::current_exe().map_err(|e| format!("Failed to locate executable: {e}"))?;
         Command::new("powershell")
             .args([
                 "-NoProfile",
@@ -868,6 +901,8 @@ pub fn start_miner(
         guard.stratum_connected = false;
         guard.first_pool_error_at = None;
         guard.pending_pool_error = None;
+        guard.last_game_check_at = None;
+        guard.devices.clear();
         guard.logs.clear();
         guard.friendly_error = None;
     }
@@ -922,7 +957,9 @@ pub fn set_game_guard(
     Ok(())
 }
 
-async fn poll_local_miner_api(backend: &str) -> Option<(f64, u64, u64, u64)> {
+async fn poll_local_miner_api(
+    backend: &str,
+) -> Option<(f64, u64, u64, u64, Vec<MinerDeviceTelemetry>)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(600))
         .build()
@@ -964,7 +1001,46 @@ async fn poll_local_miner_api(backend: &str) -> Option<(f64, u64, u64, u64)> {
             .and_then(|s| s.get("stale"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        return Some((mh, acc, rej, stale));
+
+        let mut devices = Vec::new();
+        if let Some(arr) = val.get("devices").and_then(|d| d.as_array()) {
+            for (i, dev) in arr.iter().enumerate() {
+                if !dev
+                    .get("selected")
+                    .and_then(|s| s.as_bool())
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let index = dev.get("id").and_then(|v| v.as_u64()).unwrap_or(i as u64) as usize;
+                let dev_raw_hs = dev
+                    .get("hashrate")
+                    .and_then(|h| h.get("kawpow"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let dev_mh = if dev_raw_hs > 10_000.0 {
+                    dev_raw_hs / 1_000_000.0
+                } else {
+                    dev_raw_hs
+                };
+                let mon = dev.get("monitoring_info");
+                let temp_c = mon
+                    .and_then(|m| m.get("core_temperature"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let power_watts = mon
+                    .and_then(|m| m.get("power_usage"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                devices.push(MinerDeviceTelemetry {
+                    index,
+                    hashrate_mh: dev_mh,
+                    temp_c,
+                    power_watts,
+                });
+            }
+        }
+        return Some((mh, acc, rej, stale, devices));
     }
 
     if backend == "bzminer" {
@@ -983,10 +1059,55 @@ async fn poll_local_miner_api(backend: &str) -> Option<(f64, u64, u64, u64)> {
                 .and_then(|v| v.as_f64())
                 .map(|h| if h > 10_000.0 { h / 1_000_000.0 } else { h })
                 .unwrap_or(0.0);
-            let acc = first.get("valid_solutions").and_then(|v| v.as_u64()).unwrap_or(0);
-            let rej = first.get("rejected_solutions").and_then(|v| v.as_u64()).unwrap_or(0);
-            let stale = first.get("stale_solutions").and_then(|v| v.as_u64()).unwrap_or(0);
-            return Some((mh, acc, rej, stale));
+            let acc = first
+                .get("valid_solutions")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let rej = first
+                .get("rejected_solutions")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let stale = first
+                .get("stale_solutions")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mut devices = Vec::new();
+            if let Some(arr) = val.get("devices").and_then(|d| d.as_array()) {
+                for (i, dev) in arr.iter().enumerate() {
+                    let index = dev
+                        .get("id")
+                        .or_else(|| dev.get("index"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(i as u64) as usize;
+                    let raw_dev_hs = dev
+                        .get("hashrate")
+                        .and_then(|h| {
+                            h.as_array()
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_f64())
+                                .or_else(|| h.as_f64())
+                        })
+                        .unwrap_or(0.0);
+                    let dev_mh = if raw_dev_hs > 10_000.0 {
+                        raw_dev_hs / 1_000_000.0
+                    } else {
+                        raw_dev_hs
+                    };
+                    let temp_c = dev
+                        .get("core_temp")
+                        .or_else(|| dev.get("temperature"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let power_watts = dev.get("power").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    devices.push(MinerDeviceTelemetry {
+                        index,
+                        hashrate_mh: dev_mh,
+                        temp_c,
+                        power_watts,
+                    });
+                }
+            }
+            return Some((mh, acc, rej, stale, devices));
         }
     }
 
@@ -998,10 +1119,25 @@ pub async fn get_miner_status(
     app: AppHandle,
     state: State<'_, MinerManagerState>,
 ) -> Result<MinerRuntimeStatus, String> {
-    let (should_check_game, user_wants, pause_guard, processes, was_paused, req_opt, active_backend, is_running) = {
+    let (
+        should_check_game,
+        game_check_due,
+        user_wants,
+        pause_guard,
+        processes,
+        was_paused,
+        req_opt,
+        active_backend,
+        is_running,
+    ) = {
         let guard = state.inner.lock().map_err(|_| "State lock error")?;
+        let due = guard
+            .last_game_check_at
+            .map(|t| t.elapsed().as_secs() >= 15)
+            .unwrap_or(true);
         (
             guard.user_wants_mining && guard.pause_while_gaming,
+            due,
             guard.user_wants_mining,
             guard.pause_while_gaming,
             guard.gaming_processes.clone(),
@@ -1014,8 +1150,9 @@ pub async fn get_miner_status(
 
     if is_running {
         if let Some(ref backend) = active_backend {
-            if let Some((mh, acc, rej, stale)) = poll_local_miner_api(backend).await {
+            if let Some((mh, acc, rej, stale, devices)) = poll_local_miner_api(backend).await {
                 if let Ok(mut guard) = state.inner.lock() {
+                    guard.devices = devices;
                     if mh > 0.0 {
                         guard.hashrate_mh = mh;
                         guard.stratum_connected = true;
@@ -1046,8 +1183,11 @@ pub async fn get_miner_status(
         }
     }
 
-    if should_check_game {
+    if should_check_game && game_check_due {
         let detected = find_running_game(&processes);
+        if let Ok(mut guard) = state.inner.lock() {
+            guard.last_game_check_at = Some(Instant::now());
+        }
         if let Some(game) = detected {
             let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
             if guard.child.is_some() {

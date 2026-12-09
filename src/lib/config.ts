@@ -61,6 +61,7 @@ export interface UserPreferences {
   scheduleStart: string;
   scheduleEnd: string;
   showRawLogs: boolean;
+  selectedGpuIndices: number[];
 }
 
 const STORAGE_KEY = "sealnet.desktop.endpointOverrides.v1";
@@ -81,6 +82,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   scheduleStart: "23:00",
   scheduleEnd: "07:00",
   showRawLogs: false,
+  selectedGpuIndices: [],
 };
 
 export interface EndpointOverrides {

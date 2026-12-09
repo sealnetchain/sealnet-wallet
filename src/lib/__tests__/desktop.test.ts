@@ -298,8 +298,8 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
       gpu: gtx1660,
     });
     expect(rigelBal.args).toContain("--pl");
-    expect(rigelBal.args).toContain("100");
-    expect(rigelBal.args).toContain("1450");
+    expect(rigelBal.args).toContain("106");
+    expect(rigelBal.args).toContain("1550");
     expect(rigelBal.args).toContain("tc[65-78]");
     expect(rigelBal.args).not.toContain("--intensity");
 
@@ -313,9 +313,44 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
       gpu: gtx1660,
     });
     expect(rigelMax.args).toContain("tc[70-85]");
-    expect(rigelMax.args).not.toContain("--pl");
-    expect(rigelMax.args).not.toContain("--lock-cclock");
+    expect(rigelMax.args).toContain("--pl");
+    expect(rigelMax.args).toContain("125");
+    expect(rigelMax.args).toContain("--lock-cclock");
+    expect(rigelMax.args).toContain("X");
     expect(rigelMax.args).not.toContain("--intensity");
+
+    const rigelMulti = buildMinerLaunchCommand({
+      backend: "rigel",
+      walletAddress: addr,
+      workerName: "home-pc",
+      stratumUrl: DEFAULT_CONFIG.endpoints.stratumUrl,
+      intensity: "max",
+      config: DEFAULT_CONFIG,
+      gpus: [
+        gtx1660,
+        { ...rtx3070, index: 1, defaultTdpWatts: 220, minPowerWatts: 100, maxPowerWatts: 240 },
+      ],
+      selectedGpuIndices: [0, 1],
+    });
+    expect(rigelMulti.args).toContain("125,220");
+    expect(rigelMulti.args).toContain("--multi-device-arg-mode");
+
+    const rigelSubset = buildMinerLaunchCommand({
+      backend: "rigel",
+      walletAddress: addr,
+      workerName: "home-pc",
+      stratumUrl: DEFAULT_CONFIG.endpoints.stratumUrl,
+      intensity: "max",
+      config: DEFAULT_CONFIG,
+      gpus: [
+        gtx1660,
+        { ...rtx3070, index: 1, defaultTdpWatts: 220, minPowerWatts: 100, maxPowerWatts: 240 },
+      ],
+      selectedGpuIndices: [1],
+    });
+    expect(rigelSubset.args).toContain("-d");
+    expect(rigelSubset.args).toContain("1");
+    expect(rigelSubset.args).toContain("220");
 
     expect(trm.args).toContain("--prog_config=A384");
   });

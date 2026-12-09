@@ -184,9 +184,7 @@ fn extract_archive_bytes(bytes: &[u8], dest_dir: &Path, exe_name: &str) -> Resul
         }
     }
 
-    found_exe.ok_or_else(|| {
-        format!("Downloaded archive did not contain {exe_name}.")
-    })
+    found_exe.ok_or_else(|| format!("Downloaded archive did not contain {exe_name}."))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -303,12 +301,16 @@ pub async fn ensure_miner_binary(
         .find_map(|a| {
             let name = a.get("name")?.as_str()?;
             if asset_matches_platform(name, valid_backend) {
-                a.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                a.get("browser_download_url")?
+                    .as_str()
+                    .map(|s| s.to_string())
             } else {
                 None
             }
         })
-        .ok_or_else(|| format!("No compatible {valid_backend} release package found for this OS."))?;
+        .ok_or_else(|| {
+            format!("No compatible {valid_backend} release package found for this OS.")
+        })?;
 
     if !is_trusted_github_asset_url(&download_url) {
         return Err("Refusing miner download from untrusted host.".to_string());

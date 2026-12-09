@@ -29,7 +29,7 @@
   "miner": {
     "defaultWorkerName": "home-pc",
     "minDiscreteVramGb": 3,
-    "telemetryPollIntervalMs": 2000,
+    "telemetryPollIntervalMs": 3000,
     "poolPollIntervalMs": 15000,
     "payoutThresholdSlnt": 5,
     "defaultIntensity": "balanced",

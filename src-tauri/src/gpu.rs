@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -24,6 +25,7 @@ pub struct GpuDevice {
     pub default_tdp_watts: Option<f64>,
     pub min_power_watts: Option<f64>,
     pub max_power_watts: Option<f64>,
+    pub current_power_limit_watts: Option<f64>,
 }
 
 fn hidden_command(program: &str) -> Command {
@@ -44,7 +46,7 @@ fn parse_f64(raw: &str) -> f64 {
 fn detect_nvidia_gpus() -> Vec<GpuDevice> {
     let output = hidden_command("nvidia-smi")
         .args([
-            "--query-gpu=index,name,memory.total,driver_version,utilization.gpu,utilization.memory,temperature.gpu,power.draw,fan.speed,power.default_limit,power.min_limit,power.max_limit",
+            "--query-gpu=index,name,memory.total,driver_version,utilization.gpu,utilization.memory,temperature.gpu,power.draw,fan.speed,power.default_limit,power.min_limit,power.max_limit,power.limit",
             "--format=csv,noheader,nounits",
         ])
         .output();
@@ -95,6 +97,7 @@ fn detect_nvidia_gpus() -> Vec<GpuDevice> {
             default_tdp_watts: parse_opt_watts(9),
             min_power_watts: parse_opt_watts(10),
             max_power_watts: parse_opt_watts(11),
+            current_power_limit_watts: parse_opt_watts(12),
         });
     }
 
@@ -138,10 +141,7 @@ fn detect_amd_windows_gpus(start_index: usize) -> Vec<GpuDevice> {
             .and_then(|v| v.as_str())
             .unwrap_or("AMD Radeon GPU")
             .to_string();
-        let ram_bytes = item
-            .get("AdapterRAM")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let ram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
         // Win32_VideoController AdapterRAM caps at 4 GiB (u32 max ~4293918720) on some systems;
         // treat >= 3 GiB discrete Radeon cards properly.
         let vram_gb = ((ram_bytes as f64) / 1_073_741_824.0 * 10.0).round() / 10.0;
@@ -169,6 +169,7 @@ fn detect_amd_windows_gpus(start_index: usize) -> Vec<GpuDevice> {
             default_tdp_watts: None,
             min_power_watts: None,
             max_power_watts: None,
+            current_power_limit_watts: None,
         });
     }
 
@@ -235,7 +236,8 @@ fn detect_amd_linux_gpus(start_index: usize) -> Vec<GpuDevice> {
                     power_watts = p.trim().parse::<f64>().unwrap_or(0.0) / 1_000_000.0;
                 }
                 if let Ok(pwm) = fs::read_to_string(hp.join("pwm1")) {
-                    fan_speed_pct = (pwm.trim().parse::<f64>().unwrap_or(0.0) / 255.0 * 100.0).round();
+                    fan_speed_pct =
+                        (pwm.trim().parse::<f64>().unwrap_or(0.0) / 255.0 * 100.0).round();
                 }
             }
         }
@@ -256,6 +258,7 @@ fn detect_amd_linux_gpus(start_index: usize) -> Vec<GpuDevice> {
             default_tdp_watts: None,
             min_power_watts: None,
             max_power_watts: None,
+            current_power_limit_watts: None,
         });
     }
 
@@ -267,12 +270,31 @@ fn detect_amd_other(_start_index: usize) -> Vec<GpuDevice> {
     Vec::new()
 }
 
+#[cfg(target_os = "windows")]
+static AMD_WINDOWS_CACHE: OnceLock<Vec<GpuDevice>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn cached_amd_windows_gpus(start_index: usize) -> Vec<GpuDevice> {
+    let cached = AMD_WINDOWS_CACHE.get_or_init(|| detect_amd_windows_gpus(0));
+    cached
+        .iter()
+        .enumerate()
+        .map(|(i, dev)| {
+            let mut cloned = dev.clone();
+            let idx = start_index + i;
+            cloned.id = format!("amd-{idx}");
+            cloned.index = idx;
+            cloned
+        })
+        .collect()
+}
+
 pub fn collect_discrete_gpus() -> Vec<GpuDevice> {
     let mut gpus = detect_nvidia_gpus();
     let next_idx = gpus.len();
 
     #[cfg(target_os = "windows")]
-    gpus.extend(detect_amd_windows_gpus(next_idx));
+    gpus.extend(cached_amd_windows_gpus(next_idx));
 
     #[cfg(target_os = "linux")]
     gpus.extend(detect_amd_linux_gpus(next_idx));

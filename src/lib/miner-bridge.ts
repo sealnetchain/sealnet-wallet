@@ -24,6 +24,14 @@ export interface GpuDevice {
   defaultTdpWatts?: number | null;
   minPowerWatts?: number | null;
   maxPowerWatts?: number | null;
+  currentPowerLimitWatts?: number | null;
+}
+
+export interface MinerDeviceTelemetry {
+  index: number;
+  hashrateMh: number;
+  tempC: number;
+  powerWatts: number;
 }
 
 export interface FriendlyMinerError {
@@ -39,6 +47,7 @@ export interface MinerRuntimeStatus {
   detectedGameProcess: string | null;
   backend: MinerBackend | null;
   hashrateMh: number;
+  devices?: MinerDeviceTelemetry[];
   acceptedShares: number;
   rejectedShares: number;
   staleShares?: number;
@@ -151,7 +160,11 @@ export function computeGpuPowerTargetWatts(
   intensity: IntensityPreset,
   gpu?: Pick<GpuDevice, "defaultTdpWatts" | "minPowerWatts" | "maxPowerWatts"> | null
 ): number | undefined {
-  if (intensity === "max") return undefined;
+  if (intensity === "max") {
+    return gpu?.defaultTdpWatts && gpu.defaultTdpWatts >= 60
+      ? Math.round(gpu.defaultTdpWatts)
+      : undefined;
+  }
   const defaultTdp =
     gpu?.defaultTdpWatts && gpu.defaultTdpWatts >= 60 ? gpu.defaultTdpWatts : 125;
   const minWatts =
@@ -162,7 +175,7 @@ export function computeGpuPowerTargetWatts(
     gpu?.maxPowerWatts && gpu.maxPowerWatts >= defaultTdp
       ? gpu.maxPowerWatts
       : defaultTdp;
-  const pct = intensity === "eco" ? 0.6 : 0.8;
+  const pct = intensity === "eco" ? 0.6 : 0.85;
   const raw = Math.round(defaultTdp * pct);
   return Math.max(Math.round(minWatts), Math.min(Math.round(maxWatts), raw));
 }
@@ -175,6 +188,8 @@ export function buildMinerLaunchCommand(params: {
   intensity: IntensityPreset;
   config: SealNetAppConfig;
   gpu?: GpuDevice | null;
+  gpus?: GpuDevice[];
+  selectedGpuIndices?: number[];
   isWindows?: boolean;
   extraFlags?: string;
 }): MinerLaunchCommand {
@@ -186,6 +201,8 @@ export function buildMinerLaunchCommand(params: {
     intensity,
     config,
     gpu,
+    gpus,
+    selectedGpuIndices,
     isWindows = true,
     extraFlags,
   } = params;
@@ -196,11 +213,19 @@ export function buildMinerLaunchCommand(params: {
   const safeStratumUrl = sanitizeStratumUrl(stratumUrl);
   const userWorker = `${walletAddress.trim()}.${cleanWorker}`;
   const customArgs = sanitizeExtraCliFlags(extraFlags);
-  const ecoPl = computeGpuPowerTargetWatts("eco", gpu) ?? 75;
-  const balancedPl = computeGpuPowerTargetWatts("balanced", gpu) ?? 100;
+
+  const allGpus = gpus && gpus.length > 0 ? gpus : gpu ? [gpu] : [];
+  const selectedSet = new Set(selectedGpuIndices ?? []);
+  const filteredActive =
+    selectedSet.size > 0
+      ? allGpus.filter((g) => selectedSet.has(g.index))
+      : allGpus;
+  const activeGpus = filteredActive.length > 0 ? filteredActive : allGpus;
+  const primaryActive = activeGpus[0] ?? gpu ?? null;
+
   const defaultTdpWatts =
-    gpu?.defaultTdpWatts && gpu.defaultTdpWatts >= 60
-      ? gpu.defaultTdpWatts
+    primaryActive?.defaultTdpWatts && primaryActive.defaultTdpWatts >= 60
+      ? primaryActive.defaultTdpWatts
       : undefined;
 
   if (backend === "rigel") {
@@ -217,12 +242,42 @@ export function buildMinerLaunchCommand(params: {
       "-p",
       "x",
     ];
-    // Eco (~60% TDP + 1150 MHz lock), Balanced (~80% TDP + 1450 MHz lock), Max (stock/unrestricted)
+    const allNvidia = allGpus.filter((g) => g.brand === "NVIDIA");
+    const activeNvidia = activeGpus.filter((g) => g.brand === "NVIDIA");
+    const targetGpus = activeNvidia.length > 0 ? activeNvidia : activeGpus;
+
+    const deviceArgs =
+      allNvidia.length > 1 &&
+      activeNvidia.length > 0 &&
+      activeNvidia.length < allNvidia.length
+        ? ["-d", activeNvidia.map((g) => g.index).join(",")]
+        : [];
+
+    let plArgs: string[] = [];
+    if (targetGpus.length > 1) {
+      const perGpuWatts = targetGpus.map((g) =>
+        computeGpuPowerTargetWatts(intensity, g)
+      );
+      if (perGpuWatts.some((w) => w !== undefined)) {
+        plArgs = [
+          "--pl",
+          perGpuWatts.map((w) => (w !== undefined ? String(w) : "_")).join(","),
+          "--multi-device-arg-mode",
+          "match",
+        ];
+      }
+    } else {
+      const singleWatts = computeGpuPowerTargetWatts(intensity, primaryActive);
+      if (singleWatts !== undefined) {
+        plArgs = ["--pl", String(singleWatts)];
+      }
+    }
+
+    // Eco (40% effort: ~60% TDP + 1150 MHz), Balanced (85% effort: 85% TDP + 1550 MHz), Max (stock TDP + unlocked core clock)
     const intensityArgs =
       intensity === "eco"
         ? [
-            "--pl",
-            String(ecoPl),
+            ...plArgs,
             "--lock-cclock",
             "1150",
             "--temp-limit",
@@ -237,10 +292,9 @@ export function buildMinerLaunchCommand(params: {
           ]
         : intensity === "balanced"
           ? [
-              "--pl",
-              String(balancedPl),
+              ...plArgs,
               "--lock-cclock",
-              "1450",
+              "1550",
               "--temp-limit",
               "tc[65-78]",
               "--dag-reset-mclock",
@@ -252,6 +306,9 @@ export function buildMinerLaunchCommand(params: {
               "5",
             ]
           : [
+              ...plArgs,
+              "--lock-cclock",
+              "X",
               "--temp-limit",
               "tc[70-85]",
               "--dag-reset-mclock",
@@ -271,7 +328,7 @@ export function buildMinerLaunchCommand(params: {
       backend,
       displayName: "Rigel (NVIDIA)",
       binaryPath: bin,
-      args: [...baseArgs, ...intensityArgs, ...apiArgs, ...customArgs],
+      args: [...baseArgs, ...deviceArgs, ...intensityArgs, ...apiArgs, ...customArgs],
       cliPreview: `rigel ${baseArgs.join(" ")}`,
       powerMode: intensity,
       defaultTdpWatts,
@@ -292,11 +349,24 @@ export function buildMinerLaunchCommand(params: {
       "-p",
       "x",
     ];
+    const allAmd = allGpus.filter((g) => g.brand === "AMD");
+    const activeAmd = activeGpus.filter((g) => g.brand === "AMD");
+    const deviceArgs =
+      allAmd.length > 1 &&
+      activeAmd.length > 0 &&
+      activeAmd.length < allAmd.length
+        ? [
+            "-d",
+            activeAmd
+              .map((g) => Math.max(0, allAmd.findIndex((a) => a.index === g.index)))
+              .join(","),
+          ]
+        : [];
     const intensityArgs =
       intensity === "eco"
         ? ["--prog_config=A384", "--kawpow_intensity=8", "--temp_limit=72"]
         : intensity === "balanced"
-          ? ["--kawpow_intensity=12", "--temp_limit=80"]
+          ? ["--kawpow_intensity=13", "--temp_limit=80"]
           : ["--kawpow_intensity=15", "--temp_limit=86"];
 
     const apiArgs = [
@@ -306,7 +376,7 @@ export function buildMinerLaunchCommand(params: {
       backend,
       displayName: "TeamRedMiner (AMD)",
       binaryPath: bin,
-      args: [...baseArgs, ...intensityArgs, ...apiArgs, ...customArgs],
+      args: [...baseArgs, ...deviceArgs, ...intensityArgs, ...apiArgs, ...customArgs],
       cliPreview: `teamredminer ${baseArgs.join(" ")}`,
       powerMode: intensity,
       defaultTdpWatts,
@@ -318,11 +388,19 @@ export function buildMinerLaunchCommand(params: {
     ? config.miner.binaries.bzminer.windows
     : config.miner.binaries.bzminer.linux;
   const baseArgs = ["-a", "kawpow", "-w", userWorker, "-p", safeStratumUrl];
+  const deviceArgs =
+    allGpus.length > 1 &&
+    activeGpus.length > 0 &&
+    activeGpus.length < allGpus.length
+      ? ["--devices", activeGpus.map((g) => g.index).join(",")]
+      : [];
+  const ecoPl = computeGpuPowerTargetWatts("eco", primaryActive) ?? 75;
+  const balancedPl = computeGpuPowerTargetWatts("balanced", primaryActive) ?? 106;
   const intensityArgs =
     intensity === "eco"
       ? ["--oc_power_limit", String(ecoPl), "--intensity", "16", "--temp_stop", "73"]
       : intensity === "balanced"
-        ? ["--oc_power_limit", String(balancedPl), "--intensity", "24", "--temp_stop", "82"]
+        ? ["--oc_power_limit", String(balancedPl), "--intensity", "27", "--temp_stop", "82"]
         : ["--intensity", "32", "--temp_stop", "88"];
   const apiArgs = [
     "--http_enabled",
@@ -337,7 +415,7 @@ export function buildMinerLaunchCommand(params: {
     backend: "bzminer",
     displayName: "BzMiner (NVIDIA + AMD)",
     binaryPath: bin,
-    args: [...baseArgs, ...intensityArgs, ...apiArgs, ...customArgs],
+    args: [...baseArgs, ...deviceArgs, ...intensityArgs, ...apiArgs, ...customArgs],
     cliPreview: `bzminer ${baseArgs.join(" ")}`,
     powerMode: intensity,
     defaultTdpWatts,
@@ -535,6 +613,7 @@ export async function stopNativeMiner(): Promise<MinerRuntimeStatus> {
       detectedGameProcess: null,
       backend: null,
       hashrateMh: 0,
+      devices: [],
       acceptedShares: 0,
       rejectedShares: 0,
       staleShares: 0,

@@ -5,10 +5,13 @@ import {
   Bell,
   CheckCircle2,
   Clock,
+  Download,
   Gamepad2,
   HardDriveDownload,
+  Loader2,
   MonitorDown,
   Power,
+  RefreshCw,
   RotateCcw,
   Save,
   Settings,
@@ -36,6 +39,12 @@ interface SettingsDrawerProps {
   config: SealNetAppConfig;
   preferences: UserPreferences;
   storedVault: EncryptedVault | null;
+  appVersion: string;
+  availableUpdateVersion?: string | null;
+  checkingUpdate?: boolean;
+  updateCheckNotice?: string | null;
+  onCheckForUpdates: () => void;
+  onOpenAvailableUpdate: () => void;
   onClose: () => void;
   onConfigUpdated: (next: SealNetAppConfig) => void;
   onPreferencesUpdated: (next: UserPreferences) => void;
@@ -48,6 +57,12 @@ export function SettingsDrawer({
   config,
   preferences,
   storedVault,
+  appVersion,
+  availableUpdateVersion,
+  checkingUpdate = false,
+  updateCheckNotice,
+  onCheckForUpdates,
+  onOpenAvailableUpdate,
   onClose,
   onConfigUpdated,
   onPreferencesUpdated,
@@ -408,6 +423,56 @@ export function SettingsDrawer({
                     </div>
                   )}
                 </div>
+
+                {/* App Version & Manual Update Check */}
+                <div className="rounded-2xl border border-white/10 bg-[#0E261D] p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-[#F8FAFC]">
+                          Software Updates
+                        </span>
+                        <span className="rounded-full border border-[#D4AF37]/30 bg-[#081913] px-2 py-0.5 font-mono text-[11px] font-bold text-[#F3E5AB]">
+                          v{appVersion}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#94A3B8]">
+                        {updateCheckNotice ||
+                          "Checks GitHub Releases for signed SealNet Desktop updates."}
+                      </p>
+                    </div>
+
+                    {availableUpdateVersion ? (
+                      <button
+                        type="button"
+                        onClick={onOpenAvailableUpdate}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-gradient-to-r from-[#F59E0B] to-[#FBBF24] px-3.5 py-1.5 text-xs font-extrabold text-[#081913] hover:opacity-95"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Install v{availableUpdateVersion}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onCheckForUpdates}
+                        disabled={checkingUpdate}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[#D4AF37]/35 bg-[#081913] px-3.5 py-1.5 text-xs font-bold text-[#F3E5AB] transition-colors hover:border-[#D4AF37]/60 disabled:opacity-60"
+                      >
+                        {checkingUpdate ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D4AF37]" />
+                            <span>Checking...</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className="h-3.5 w-3.5 text-[#D4AF37]" />
+                            <span>Check for Updates</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
               </>
             )}
 
@@ -565,7 +630,7 @@ export function SettingsDrawer({
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-3 text-[11px] text-[#94A3B8]">
             <span className="font-medium text-[#CBD5E1]/80">
-              SealNet Desktop v1.0.0
+              SealNet Desktop v{appVersion}
             </span>
             <span>&copy; 2026 SealNet Core. All rights reserved.</span>
           </div>

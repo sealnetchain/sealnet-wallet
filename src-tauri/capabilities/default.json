@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for SealNet Desktop",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-show",
@@ -10,6 +12,9 @@
     "core:window:allow-set-focus",
     "core:window:allow-unminimize",
     "autostart:default",
-    "notification:default"
+    "notification:default",
+    "process:default",
+    "process:allow-restart",
+    "updater:default"
   ]
 }

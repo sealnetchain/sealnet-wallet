@@ -8,7 +8,15 @@ import { FirstRunWelcomeModal } from "./components/FirstRunWelcomeModal";
 import { IconRail, type NavView } from "./components/IconRail";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { ShareSealNetModal } from "./components/ShareSealNetModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { WalletTab, type ActiveWalletSession } from "./components/WalletTab";
+import {
+  checkForAppUpdate,
+  closePendingUpdate,
+  getAppVersion,
+  installAppUpdate,
+  type AppUpdate,
+} from "./lib/updater";
 import {
   loadConfig,
   loadPreferences,
@@ -130,12 +138,29 @@ export function App() {
   const [shareOpen, setShareOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const [appVersion, setAppVersion] = useState<string>(config.version);
+  const [pendingUpdate, setPendingUpdate] = useState<AppUpdate | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckNotice, setUpdateCheckNotice] = useState<string | null>(
+    null
+  );
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(
+    null
+  );
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const pendingUpdateRef = useRef<AppUpdate | null>(null);
+  pendingUpdateRef.current = pendingUpdate;
+
   const [gpuReady, setGpuReady] = useState(false);
   const [chainReady, setChainReady] = useState(false);
   const splashStartRef = useRef(Date.now());
   const splashCompletedRef = useRef(false);
   const scheduleStartedRef = useRef(false);
   const lastConfirmedPaidRef = useRef<number | null>(null);
+  const latestHashrateRef = useRef(0);
+  latestHashrateRef.current = minerStatus.hashrateMh;
 
   const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
     try {
@@ -226,6 +251,54 @@ export function App() {
     };
   }, []);
 
+  // Load app version & run silent update check 5s after startup
+  useEffect(() => {
+    let active = true;
+    void getAppVersion().then((ver) => {
+      if (active) setAppVersion(ver);
+    });
+
+    if (!isTauri()) {
+      return () => {
+        active = false;
+      };
+    }
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const found = await checkForAppUpdate();
+        if (!active) {
+          await closePendingUpdate(found);
+          return;
+        }
+        if (found) {
+          if (
+            pendingUpdateRef.current &&
+            pendingUpdateRef.current !== found
+          ) {
+            await closePendingUpdate(pendingUpdateRef.current);
+          }
+          setPendingUpdate(found);
+          setUpdateModalOpen(true);
+        }
+      } catch {
+        // Silent background check: ignore offline or missing manifest errors
+      }
+    }, 5000);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  // Release any un-installed Update resource on unmount
+  useEffect(() => {
+    return () => {
+      void closePendingUpdate(pendingUpdateRef.current);
+    };
+  }, []);
+
   // Sync Windows close-button behavior preference ("ask" | "tray" | "exit")
   useEffect(() => {
     void syncCloseBehavior(preferences.closeBehavior ?? "ask");
@@ -306,17 +379,30 @@ export function App() {
     () => filterDiscreteGpus(rawGpus, config.miner.minDiscreteVramGb),
     [rawGpus, config.miner.minDiscreteVramGb]
   );
-  const primaryGpu = discreteGpus[0] ?? null;
+
+  const activeGpus = useMemo(() => {
+    const sel = new Set(preferences.selectedGpuIndices ?? []);
+    if (sel.size === 0) return discreteGpus;
+    const filtered = discreteGpus.filter((g) => sel.has(g.index));
+    return filtered.length > 0 ? filtered : discreteGpus;
+  }, [discreteGpus, preferences.selectedGpuIndices]);
+
+  const primaryGpu = activeGpus[0] ?? discreteGpus[0] ?? null;
+
+  const activeGpuNames = useMemo(
+    () => activeGpus.map((g) => g.model),
+    [activeGpus]
+  );
 
   const selectedBackend = useMemo(
-    () => selectOptimalMinerBackend(discreteGpus, config.miner.minDiscreteVramGb),
-    [discreteGpus, config.miner.minDiscreteVramGb]
+    () => selectOptimalMinerBackend(activeGpus, config.miner.minDiscreteVramGb),
+    [activeGpus, config.miner.minDiscreteVramGb]
   );
 
   const payoutAddress = activeWallet?.address || storedVault?.address || "";
 
   const startMiningWithMode = useCallback(
-    async (modeOverride?: IntensityPreset) => {
+    async (modeOverride?: IntensityPreset, selectedIndicesOverride?: number[]) => {
       setActionFriendlyError(null);
       if (!isValidSealNetAddress(payoutAddress)) {
         setTransferFocus("all");
@@ -325,8 +411,22 @@ export function App() {
         return;
       }
 
+      const indicesToUse =
+        selectedIndicesOverride ?? preferences.selectedGpuIndices;
+      const selSet = new Set(indicesToUse ?? []);
+      const filteredForLaunch =
+        selSet.size > 0
+          ? discreteGpus.filter((g) => selSet.has(g.index))
+          : discreteGpus;
+      const targetGpus =
+        filteredForLaunch.length > 0 ? filteredForLaunch : discreteGpus;
+      const targetPrimaryGpu = targetGpus[0] ?? primaryGpu;
+
       const modeToUse = modeOverride ?? preferences.gpuMode;
-      const backend = selectedBackend ?? "rigel";
+      const backend =
+        selectOptimalMinerBackend(targetGpus, config.miner.minDiscreteVramGb) ??
+        selectedBackend ??
+        "rigel";
       const launch = buildMinerLaunchCommand({
         backend,
         walletAddress: payoutAddress,
@@ -334,7 +434,9 @@ export function App() {
         stratumUrl: config.endpoints.stratumUrl,
         intensity: modeToUse,
         config,
-        gpu: primaryGpu,
+        gpu: targetPrimaryGpu,
+        gpus: discreteGpus,
+        selectedGpuIndices: indicesToUse,
         extraFlags: preferences.extraCliFlags,
         isWindows:
           typeof navigator !== "undefined"
@@ -408,6 +510,8 @@ export function App() {
       preferences.workerName,
       preferences.extraCliFlags,
       preferences.pauseWhileGaming,
+      preferences.selectedGpuIndices,
+      discreteGpus,
       selectedBackend,
       primaryGpu,
       config,
@@ -505,6 +609,61 @@ export function App() {
     await confirmFullExit();
   }
 
+  async function handleCheckForUpdates() {
+    if (!isNativeRuntime) {
+      setUpdateCheckNotice(
+        `Preview mode (v${appVersion}) — native updater runs in desktop build.`
+      );
+      return;
+    }
+    setCheckingUpdate(true);
+    setUpdateCheckNotice(null);
+    setUpdateError(null);
+    try {
+      const found = await checkForAppUpdate();
+      if (found) {
+        if (
+          pendingUpdateRef.current &&
+          pendingUpdateRef.current !== found
+        ) {
+          await closePendingUpdate(pendingUpdateRef.current);
+        }
+        setPendingUpdate(found);
+        setUpdateCheckNotice(`Update v${found.version} is available!`);
+        setSettingsOpen(false);
+        setUpdateModalOpen(true);
+      } else {
+        setUpdateCheckNotice(`You're on the latest version (v${appVersion}).`);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Could not reach update server.";
+      setUpdateCheckNotice(`Update check failed: ${msg}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!pendingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgressPct(0);
+    setPreviewHashing(false);
+    try {
+      await installAppUpdate(pendingUpdate, (pct) => {
+        setUpdateProgressPct(pct);
+      });
+    } catch (err) {
+      setInstallingUpdate(false);
+      setUpdateError(
+        err instanceof Error
+          ? err.message
+          : "Update installation failed. Please try again."
+      );
+    }
+  }
+
   async function handleEnableAdminPower() {
     try {
       await restartAsAdminForPowerControl();
@@ -529,6 +688,34 @@ export function App() {
       await startMiningWithMode(mode);
       setSwitchingProfile(false);
       showToast(`Switched GPU Mode to ${mode.toUpperCase()}`);
+    }
+  }
+
+  // Multi-GPU Toggle — persists selected GPU indices and restarts sidecar if active
+  async function handleToggleGpuIndex(gpuIndex: number) {
+    const currentSet = new Set(
+      preferences.selectedGpuIndices.length > 0
+        ? preferences.selectedGpuIndices
+        : discreteGpus.map((g) => g.index)
+    );
+    if (currentSet.has(gpuIndex)) {
+      if (currentSet.size <= 1) return;
+      currentSet.delete(gpuIndex);
+    } else {
+      currentSet.add(gpuIndex);
+    }
+    const nextIndices = discreteGpus
+      .map((g) => g.index)
+      .filter((idx) => currentSet.has(idx));
+    const updated = savePreferences({ selectedGpuIndices: nextIndices });
+    setPreferences(updated);
+
+    if (minerStatus.running || previewHashing) {
+      setSwitchingProfile(true);
+      await stopMiningCleanly();
+      await startMiningWithMode(undefined, nextIndices);
+      setSwitchingProfile(false);
+      showToast(`Updated active GPUs (${nextIndices.length} active)`);
     }
   }
 
@@ -624,7 +811,7 @@ export function App() {
           fetchLiveNetworkOverview(config),
           fetchPoolTrackerState(
             isValidSealNetAddress(payoutAddress) ? payoutAddress : "",
-            minerStatus.hashrateMh,
+            latestHashrateRef.current,
             config
           ),
           isValidSealNetAddress(payoutAddress)
@@ -667,7 +854,6 @@ export function App() {
   }, [
     config,
     payoutAddress,
-    minerStatus.hashrateMh,
     preferences.payoutNotifications,
   ]);
 
@@ -825,6 +1011,8 @@ export function App() {
               explorerState={explorerState}
               poolState={poolState}
               gpu={primaryGpu}
+              gpus={discreteGpus}
+              selectedGpuIndices={preferences.selectedGpuIndices}
               minerStatus={minerStatus}
               preferences={preferences}
               switchingProfile={switchingProfile}
@@ -833,6 +1021,7 @@ export function App() {
               quickPauseRemainingMs={quickPauseRemainingMs}
               onStartOrStop={() => void handleStartOrStop()}
               onSelectGpuMode={(m) => void handleSelectGpuMode(m)}
+              onToggleGpuIndex={(idx) => void handleToggleGpuIndex(idx)}
               onQuickPause={(h) => void handleQuickPause(h)}
               onOpenSend={() => {
                 setTransferFocus("send");
@@ -942,6 +1131,9 @@ export function App() {
       {/* Share SealNet Modal */}
       <ShareSealNetModal
         open={shareOpen}
+        isMining={minerStatus.running && !isPausedAny}
+        hashrateMh={minerStatus.hashrateMh}
+        gpuNames={activeGpuNames}
         onClose={() => setShareOpen(false)}
       />
 
@@ -951,9 +1143,29 @@ export function App() {
         config={config}
         preferences={preferences}
         storedVault={storedVault}
+        appVersion={appVersion}
+        availableUpdateVersion={pendingUpdate?.version ?? null}
+        checkingUpdate={checkingUpdate}
+        updateCheckNotice={updateCheckNotice}
+        onCheckForUpdates={() => void handleCheckForUpdates()}
+        onOpenAvailableUpdate={() => {
+          setSettingsOpen(false);
+          setUpdateModalOpen(true);
+        }}
         onClose={() => setSettingsOpen(false)}
         onConfigUpdated={setConfig}
         onPreferencesUpdated={setPreferences}
+      />
+
+      {/* In-App Auto-Update Modal */}
+      <UpdateModal
+        open={updateModalOpen}
+        update={pendingUpdate}
+        installing={installingUpdate}
+        progressPct={updateProgressPct}
+        error={updateError}
+        onInstall={() => void handleInstallUpdate()}
+        onDismiss={() => setUpdateModalOpen(false)}
       />
     </div>
   );

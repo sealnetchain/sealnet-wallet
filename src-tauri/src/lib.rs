@@ -186,6 +186,8 @@ fn open_external_url(url: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -235,8 +237,13 @@ pub fn run() {
             });
             let open_item =
                 MenuItem::with_id(app, "open", "Open SealNet Desktop", true, None::<&str>)?;
-            let toggle_item =
-                MenuItem::with_id(app, "toggle_mine", "Start / Pause Mining", true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(
+                app,
+                "toggle_mine",
+                "Start / Pause Mining",
+                true,
+                None::<&str>,
+            )?;
             let status_item = MenuItem::with_id(
                 app,
                 "status",
@@ -244,8 +251,7 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let quit_item =
-                MenuItem::with_id(app, "quit", "Quit Completely", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Completely", true, None::<&str>)?;
 
             {
                 let tray_state = app.state::<TrayControllerState>();
@@ -257,10 +263,8 @@ pub fn run() {
                 };
             }
 
-            let menu = Menu::with_items(
-                app,
-                &[&open_item, &toggle_item, &status_item, &quit_item],
-            )?;
+            let menu =
+                Menu::with_items(app, &[&open_item, &toggle_item, &status_item, &quit_item])?;
 
             let mut builder = TrayIconBuilder::with_id("sealnet-tray")
                 .menu(&menu)

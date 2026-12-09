@@ -47,7 +47,7 @@ export function IconRail({
   return (
     <aside
       aria-label="Primary Navigation"
-      className="flex w-[64px] shrink-0 flex-col items-center justify-between border-r border-[#D4AF37]/15 bg-[#081913]/95 py-4 backdrop-blur-xl"
+      className="flex w-[64px] shrink-0 flex-col items-center justify-between border-r border-[#D4AF37]/15 bg-[#081913]/[0.96] py-4"
     >
       {/* Top SealNet Emblem + Nav */}
       <div className="flex flex-col items-center gap-6">

@@ -102,10 +102,16 @@ pub async fn http_request(input: HttpRequestInput) -> Result<HttpResponseOutput,
         client.get(target_url)
     };
 
-    let res = req.send().await.map_err(|e| format!("Request failed: {e}"))?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("Request failed: {e}"))?;
     let status = res.status().as_u16();
     let ok = res.status().is_success();
-    if res.content_length().is_some_and(|len| len as usize > MAX_RESPONSE_BYTES) {
+    if res
+        .content_length()
+        .is_some_and(|len| len as usize > MAX_RESPONSE_BYTES)
+    {
         return Err("Response exceeds maximum allowed payload size.".to_string());
     }
     let bytes = res

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SealNet Desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "tech.sealnetchain.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -49,6 +49,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "publisher": "SealNet Core",
     "copyright": "Copyright © 2026 SealNet Core. All rights reserved.",
     "targets": [
@@ -61,5 +62,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDgxOEY2Q0Q2MzZDNTZBODAKUldTQWFzVTIxbXlQZ1l3Uy9yRzZ3WjdzNVNkSFFwVzBPdGZKOGhOUWNwTGxFVTQyL1ZXcGhjZjUK",
+      "endpoints": [
+        "https://github.com/sealnetchain/sealnet-wallet/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
