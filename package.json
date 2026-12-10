@@ -1,6 +1,6 @@
 {
   "name": "sealnet-desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": false,
   "description": "Open-source SealNet Desktop App — 12-word BIP39 Self-Custody Wallet ($SLNT + SEALGOLD) and 1-Click KAWPOW Easy Miner.",
   "license": "MIT",

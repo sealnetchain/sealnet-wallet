@@ -28,6 +28,8 @@ interface ControlDockProps {
   hasStoredVault: boolean;
   explorerState: WalletExplorerState | null;
   poolState: PoolTrackerState | null;
+  estimatedDailySlnt?: number;
+  isReconnecting?: boolean;
   gpu: GpuDevice | null;
   gpus: GpuDevice[];
   selectedGpuIndices: number[];
@@ -98,6 +100,8 @@ export function ControlDock({
   hasStoredVault,
   explorerState,
   poolState,
+  estimatedDailySlnt,
+  isReconnecting = false,
   gpu,
   gpus,
   selectedGpuIndices,
@@ -544,7 +548,10 @@ export function ControlDock({
               <span>Est. Daily Yield</span>
             </div>
             <div className="font-mono text-lg font-extrabold text-[#10B981] tabular-nums">
-              ~{formatDailyYieldSlnt(poolState?.estimatedDailySlnt ?? 0)}{" "}
+              ~
+              {formatDailyYieldSlnt(
+                estimatedDailySlnt ?? poolState?.estimatedDailySlnt ?? 0
+              )}{" "}
               <span className="text-xs font-bold text-[#94A3B8]">SLNT</span>
             </div>
           </div>
@@ -580,22 +587,29 @@ export function ControlDock({
 
       {/* 5. Warm Gold Treasury Card (Bottom of Dock) */}
       <div className="relative overflow-hidden rounded-2xl border border-[#F3E5AB]/50 bg-gradient-to-br from-[#D4AF37] via-[#E5BA41] to-[#F59E0B] p-4 text-[#081913] shadow-[0_10px_28px_rgba(212,175,55,0.25)]">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#081913]/90">
             <Wallet className="h-4 w-4" />
             <span>Treasury</span>
           </div>
-          {walletAddress && (
-            <button
-              type="button"
-              onClick={onExportUsbBackup}
-              title="Export Encrypted Backup to USB / File"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#081913]/15 px-2.5 py-1 text-xs font-bold text-[#081913] hover:bg-[#081913]/25"
-            >
-              <HardDriveDownload className="h-3.5 w-3.5" />
-              <span>USB Backup</span>
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {isReconnecting && (
+              <span className="rounded-full bg-[#081913]/20 px-2 py-0.5 text-[10px] font-bold text-[#081913]">
+                Offline / Reconnecting...
+              </span>
+            )}
+            {walletAddress && (
+              <button
+                type="button"
+                onClick={onExportUsbBackup}
+                title="Export Encrypted Backup to USB / File"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#081913]/15 px-2.5 py-1 text-xs font-bold text-[#081913] hover:bg-[#081913]/25"
+              >
+                <HardDriveDownload className="h-3.5 w-3.5" />
+                <span>USB Backup</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {walletAddress ? (

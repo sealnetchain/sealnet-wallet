@@ -139,6 +139,7 @@ export function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const [appVersion, setAppVersion] = useState<string>(config.version);
+  const [consecutiveSyncFailures, setConsecutiveSyncFailures] = useState(0);
   const [pendingUpdate, setPendingUpdate] = useState<AppUpdate | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -160,6 +161,7 @@ export function App() {
   const scheduleStartedRef = useRef(false);
   const lastConfirmedPaidRef = useRef<number | null>(null);
   const latestHashrateRef = useRef(0);
+  const lastValidDailySlntRef = useRef(0);
   latestHashrateRef.current = minerStatus.hashrateMh;
 
   const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
@@ -795,6 +797,7 @@ export function App() {
   // Live Network + Pool + Wallet Explorer Sync
   useEffect(() => {
     let active = true;
+    setConsecutiveSyncFailures(0);
     const syncDeadline = window.setTimeout(() => {
       if (active) setChainReady(true);
     }, 1600);
@@ -819,9 +822,91 @@ export function App() {
             : Promise.resolve(null),
         ]);
         if (!active) return;
-        setNetworkOverview(ov);
-        setPoolState(pool);
-        if (walletData) setExplorerState(walletData);
+        if (ov.isLive) {
+          setNetworkOverview((prev) => {
+            if (!prev) return ov;
+            return {
+              ...ov,
+              blockHeight: ov.blockHeight > 0 ? ov.blockHeight : prev.blockHeight,
+              difficulty: ov.difficulty > 0 ? ov.difficulty : prev.difficulty,
+              networkHashrateMh:
+                ov.networkHashrateMh > 0
+                  ? ov.networkHashrateMh
+                  : prev.networkHashrateMh,
+              poolHashrateMh:
+                ov.poolHashrateMh > 0 ? ov.poolHashrateMh : prev.poolHashrateMh,
+              activeMiners:
+                ov.activeMiners > 0 ? ov.activeMiners : prev.activeMiners,
+              activeWorkers:
+                ov.activeWorkers > 0 ? ov.activeWorkers : prev.activeWorkers,
+            };
+          });
+        }
+
+        if (pool.poolReachable) {
+          setPoolState((prev) => {
+            if (!prev) return pool;
+            return {
+              ...pool,
+              unpaidBalanceSlnt: pool.minerReachable
+                ? pool.unpaidBalanceSlnt
+                : prev.unpaidBalanceSlnt,
+              confirmedPayoutsSlnt: pool.minerReachable
+                ? pool.confirmedPayoutsSlnt
+                : prev.confirmedPayoutsSlnt,
+              payoutThresholdSlnt:
+                pool.payoutThresholdSlnt > 0
+                  ? pool.payoutThresholdSlnt
+                  : prev.payoutThresholdSlnt,
+              poolHashrateMh:
+                pool.poolHashrateMh > 0
+                  ? pool.poolHashrateMh
+                  : prev.poolHashrateMh,
+              networkHashrateMh:
+                pool.networkHashrateMh > 0
+                  ? pool.networkHashrateMh
+                  : prev.networkHashrateMh,
+              networkDifficulty:
+                pool.networkDifficulty > 0
+                  ? pool.networkDifficulty
+                  : prev.networkDifficulty,
+              estimatedDailySlnt:
+                pool.estimatedDailySlnt > 0
+                  ? pool.estimatedDailySlnt
+                  : prev.estimatedDailySlnt,
+              blockHeight:
+                pool.blockHeight > 0 ? pool.blockHeight : prev.blockHeight,
+            };
+          });
+        }
+
+        if (walletData) {
+          setExplorerState((prev) => {
+            if (!prev || prev.address !== walletData.address) {
+              return walletData;
+            }
+            if (!walletData.explorerReachable) {
+              return prev;
+            }
+            return {
+              ...walletData,
+              blockHeight:
+                walletData.blockHeight > 0
+                  ? walletData.blockHeight
+                  : prev.blockHeight,
+            };
+          });
+        }
+
+        const anyCoreEndpointReachable =
+          ov.isLive ||
+          pool.poolReachable ||
+          Boolean(walletData?.explorerReachable);
+        if (anyCoreEndpointReachable) {
+          setConsecutiveSyncFailures(0);
+        } else {
+          setConsecutiveSyncFailures((c) => c + 1);
+        }
 
         // Payout desktop notification if confirmed payouts increased
         if (
@@ -838,6 +923,10 @@ export function App() {
         }
         if (pool.poolReachable) {
           lastConfirmedPaidRef.current = pool.confirmedPayoutsSlnt;
+        }
+      } catch {
+        if (active) {
+          setConsecutiveSyncFailures((c) => c + 1);
         }
       } finally {
         if (active) setChainReady(true);
@@ -951,6 +1040,31 @@ export function App() {
           ? translateFriendlyMinerError(minerStatus.message, minerStatus.recentLogs)
           : null);
 
+  const isReconnecting = consecutiveSyncFailures >= 3;
+
+  const netHashForYieldMh =
+    (networkOverview?.networkHashrateMh ?? 0) > 0
+      ? networkOverview!.networkHashrateMh
+      : (poolState?.networkHashrateMh ?? 0);
+  const blockRewardForYield =
+    networkOverview?.blockRewardSlnt || poolState?.blockRewardSlnt || 5;
+  let stabilizedDailySlnt = 0;
+  if (minerStatus.running && !isPausedAny) {
+    if (minerStatus.hashrateMh > 0 && netHashForYieldMh > 0) {
+      const computed =
+        (minerStatus.hashrateMh / netHashForYieldMh) * 1440 * blockRewardForYield;
+      if (Number.isFinite(computed) && computed > 0) {
+        lastValidDailySlntRef.current = computed;
+      }
+      stabilizedDailySlnt = lastValidDailySlntRef.current;
+    } else {
+      stabilizedDailySlnt =
+        lastValidDailySlntRef.current || (poolState?.estimatedDailySlnt ?? 0);
+    }
+  } else {
+    lastValidDailySlntRef.current = 0;
+  }
+
   return (
     <div className="flex h-screen overflow-hidden bg-[#0E261D] text-[#F8FAFC]">
       {/* Slim Far-Left 64px Icon Rail */}
@@ -1010,6 +1124,8 @@ export function App() {
               hasStoredVault={Boolean(storedVault)}
               explorerState={explorerState}
               poolState={poolState}
+              estimatedDailySlnt={stabilizedDailySlnt}
+              isReconnecting={isReconnecting}
               gpu={primaryGpu}
               gpus={discreteGpus}
               selectedGpuIndices={preferences.selectedGpuIndices}
@@ -1051,6 +1167,7 @@ export function App() {
               gpu={primaryGpu}
               networkOverview={networkOverview}
               minerStatus={minerStatus}
+              isReconnecting={isReconnecting}
               friendlyError={effectiveFriendlyError}
               minersFolder={minersFolder}
               settingUpMiner={settingUpMiner}
@@ -1096,7 +1213,28 @@ export function App() {
               }
               onWalletUnlocked={setActiveWallet}
               onVaultChanged={setStoredVault}
-              onExplorerStateChanged={setExplorerState}
+              onExplorerStateChanged={(next) => {
+                if (!next) {
+                  setExplorerState(null);
+                  return;
+                }
+                if (next.explorerReachable) {
+                  setConsecutiveSyncFailures(0);
+                }
+                setExplorerState((prev) => {
+                  if (!prev || prev.address !== next.address) {
+                    return next;
+                  }
+                  if (!next.explorerReachable) {
+                    return prev;
+                  }
+                  return {
+                    ...next,
+                    blockHeight:
+                      next.blockHeight > 0 ? next.blockHeight : prev.blockHeight,
+                  };
+                });
+              }}
             />
           </div>
         )}

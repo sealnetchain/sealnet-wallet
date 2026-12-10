@@ -226,6 +226,8 @@ pub struct MinerInner {
     pub last_share_kind: Option<String>,
     pub started_at: Option<Instant>,
     pub last_game_check_at: Option<Instant>,
+    pub last_api_update_at: Option<Instant>,
+    pub low_hashrate_streak: u8,
     pub logs: VecDeque<String>,
     pub binary_available: bool,
     pub nvml_permission_needed: bool,
@@ -432,23 +434,71 @@ fn push_log(inner: &mut MinerInner, line: String) {
     inner.logs.push_back(line);
 }
 
+fn update_smoothed_hashrate(inner: &mut MinerInner, sample_mh: f64, from_api: bool) {
+    if !sample_mh.is_finite() || sample_mh <= 0.0 || sample_mh >= 50_000.0 {
+        return;
+    }
+
+    // Prefer structured local HTTP API over noisy stdout lines when API is active
+    if !from_api {
+        if let Some(last_api) = inner.last_api_update_at {
+            if last_api.elapsed().as_secs() < 10 {
+                return;
+            }
+        }
+    }
+
+    // Reject single-tick extreme drops (e.g. 13.22 -> 1.22 MH/s) unless repeated
+    if inner.hashrate_mh > 1.0 && sample_mh < inner.hashrate_mh * 0.25 {
+        inner.low_hashrate_streak = inner.low_hashrate_streak.saturating_add(1);
+        if inner.low_hashrate_streak < 2 {
+            return;
+        }
+    } else {
+        inner.low_hashrate_streak = 0;
+    }
+
+    if inner.hashrate_mh <= 0.0 {
+        inner.hashrate_mh = sample_mh;
+    } else if from_api {
+        inner.hashrate_mh = inner.hashrate_mh * 0.35 + sample_mh * 0.65;
+    } else {
+        inner.hashrate_mh = inner.hashrate_mh * 0.70 + sample_mh * 0.30;
+    }
+
+    inner.stratum_connected = true;
+    inner.first_pool_error_at = None;
+    inner.pending_pool_error = None;
+    inner.friendly_error = None;
+}
+
+fn parse_hashrate_mh_from_log(lower: &str) -> Option<f64> {
+    for (unit, divisor) in [("mh/s", 1.0), ("kh/s", 1_000.0)] {
+        if let Some(idx) = lower.find(unit) {
+            let prefix = lower[..idx].trim();
+            if let Some(token) = prefix.split_whitespace().last() {
+                let cleaned = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+                if let Ok(val) = cleaned.parse::<f64>() {
+                    return Some(val / divisor);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_miner_log_line(inner: &mut MinerInner, line: &str) {
     let lower = line.to_lowercase();
 
-    // Parse hashrate like "31.42 MH/s" or "31.42 mh/s"
-    if let Some(idx) = lower.find("mh/s") {
-        let prefix = lower[..idx].trim();
-        if let Some(token) = prefix.split_whitespace().last() {
-            let cleaned = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-            if let Ok(val) = cleaned.parse::<f64>() {
-                if val > 0.0 && val < 50_000.0 {
-                    inner.hashrate_mh = val;
-                    inner.stratum_connected = true;
-                    inner.first_pool_error_at = None;
-                    inner.pending_pool_error = None;
-                    inner.friendly_error = None;
-                }
-            }
+    // Only parse hashrate from complete summary lines, never transient per-GPU frames
+    let is_per_gpu_line =
+        lower.contains("gpu #") || lower.contains("gpu#") || lower.contains("gpu0") || lower.contains("gpu1");
+    let is_summary_line =
+        lower.contains("total") || lower.contains("summary") || lower.contains("kawpow") || !is_per_gpu_line;
+
+    if is_summary_line {
+        if let Some(mh) = parse_hashrate_mh_from_log(&lower) {
+            update_smoothed_hashrate(inner, mh, false);
         }
     }
 
@@ -738,6 +788,8 @@ pub fn kill_child(inner: &mut MinerInner) {
         inner.job = None;
     }
     inner.hashrate_mh = 0.0;
+    inner.low_hashrate_streak = 0;
+    inner.last_api_update_at = None;
     inner.devices.clear();
 }
 
@@ -902,6 +954,8 @@ pub fn start_miner(
         guard.first_pool_error_at = None;
         guard.pending_pool_error = None;
         guard.last_game_check_at = None;
+        guard.last_api_update_at = None;
+        guard.low_hashrate_streak = 0;
         guard.devices.clear();
         guard.logs.clear();
         guard.friendly_error = None;
@@ -1154,11 +1208,8 @@ pub async fn get_miner_status(
                 if let Ok(mut guard) = state.inner.lock() {
                     guard.devices = devices;
                     if mh > 0.0 {
-                        guard.hashrate_mh = mh;
-                        guard.stratum_connected = true;
-                        guard.first_pool_error_at = None;
-                        guard.pending_pool_error = None;
-                        guard.friendly_error = None;
+                        guard.last_api_update_at = Some(Instant::now());
+                        update_smoothed_hashrate(&mut guard, mh, true);
                     }
                     if acc > guard.accepted_shares {
                         guard.accepted_shares = acc;
@@ -1228,4 +1279,173 @@ pub async fn get_miner_status(
 
     let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
     Ok(build_status(&mut guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashrate_smoothing_startup_ramp_and_steady_state() {
+        let mut inner = MinerInner::default();
+
+        // Transient zero during DAG warmup keeps hashrate at 0.0
+        update_smoothed_hashrate(&mut inner, 0.0, false);
+        assert_eq!(inner.hashrate_mh, 0.0);
+
+        // First positive ramp reading sets initial hashrate directly
+        update_smoothed_hashrate(&mut inner, 0.95, false);
+        assert!((inner.hashrate_mh - 0.95).abs() < 1e-6);
+        assert!(inner.stratum_connected);
+
+        // Ramp toward full card speed smooths cleanly
+        update_smoothed_hashrate(&mut inner, 13.0, false);
+        let expected_ramp = 0.95 * 0.70 + 13.0 * 0.30;
+        assert!((inner.hashrate_mh - expected_ramp).abs() < 1e-6);
+
+        // Steady-state averaging settles smoothly via stdout 0.70/0.30 and API 0.35/0.65
+        update_smoothed_hashrate(&mut inner, 13.4, false);
+        let expected_stdout = expected_ramp * 0.70 + 13.4 * 0.30;
+        assert!((inner.hashrate_mh - expected_stdout).abs() < 1e-6);
+
+        inner.last_api_update_at = Some(Instant::now());
+        update_smoothed_hashrate(&mut inner, 13.6, true);
+        let expected_api = expected_stdout * 0.35 + 13.6 * 0.65;
+        assert!((inner.hashrate_mh - expected_api).abs() < 1e-6);
+
+        // Noisy stdout tick within 10s of a fresh API update is ignored
+        update_smoothed_hashrate(&mut inner, 19.5, false);
+        assert!((inner.hashrate_mh - expected_api).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hashrate_smoothing_ignores_transient_zeros_and_invalid_samples() {
+        let mut inner = MinerInner::default();
+        update_smoothed_hashrate(&mut inner, 13.25, true);
+
+        for invalid in [0.0, -4.5, f64::NAN, f64::INFINITY, 50_000.0, 99_999.0] {
+            update_smoothed_hashrate(&mut inner, invalid, true);
+            assert!(
+                (inner.hashrate_mh - 13.25).abs() < 1e-6,
+                "invalid sample {invalid} should not alter smoothed hashrate"
+            );
+        }
+    }
+
+    #[test]
+    fn hashrate_smoothing_dampens_spikes_and_guards_single_tick_drops() {
+        let mut inner = MinerInner::default();
+        update_smoothed_hashrate(&mut inner, 13.0, false);
+
+        // Sudden stdout spike is dampened rather than replacing the value outright
+        update_smoothed_hashrate(&mut inner, 26.0, false);
+        let after_spike = 13.0 * 0.70 + 26.0 * 0.30;
+        assert!((inner.hashrate_mh - after_spike).abs() < 1e-6);
+
+        // Single extreme drop (< 25% of current when > 1.0 MH/s) is rejected
+        update_smoothed_hashrate(&mut inner, 1.22, false);
+        assert!((inner.hashrate_mh - after_spike).abs() < 1e-6);
+        assert_eq!(inner.low_hashrate_streak, 1);
+
+        // Second consecutive low sample confirms a real slowdown and updates EMA
+        update_smoothed_hashrate(&mut inner, 1.22, false);
+        let after_confirmed_drop = after_spike * 0.70 + 1.22 * 0.30;
+        assert!((inner.hashrate_mh - after_confirmed_drop).abs() < 1e-6);
+        assert_eq!(inner.low_hashrate_streak, 2);
+    }
+
+    #[test]
+    fn rigel_console_parses_accepted_rejected_and_stale_shares() {
+        let mut inner = MinerInner::default();
+
+        parse_miner_log_line(
+            &mut inner,
+            "[2026-12-09 16:02:10] [kawpow] Share #1 accepted (42 ms)",
+        );
+        assert_eq!(inner.accepted_shares, 1);
+        assert_eq!(inner.rejected_shares, 0);
+        assert_eq!(inner.stale_shares, 0);
+        assert_eq!(inner.last_share_kind.as_deref(), Some("accepted"));
+        assert!(inner.stratum_connected);
+
+        parse_miner_log_line(
+            &mut inner,
+            "[2026-12-09 16:02:20] [kawpow] Share #2 rejected: low difficulty",
+        );
+        assert_eq!(inner.accepted_shares, 1);
+        assert_eq!(inner.rejected_shares, 1);
+        assert_eq!(inner.stale_shares, 0);
+        assert_eq!(inner.last_share_kind.as_deref(), Some("rejected"));
+
+        parse_miner_log_line(
+            &mut inner,
+            "[2026-12-09 16:02:25] [kawpow] Share #3 rejected: job not found",
+        );
+        assert_eq!(inner.accepted_shares, 1);
+        assert_eq!(inner.rejected_shares, 1);
+        assert_eq!(inner.stale_shares, 1);
+        assert_eq!(inner.last_share_kind.as_deref(), Some("stale"));
+    }
+
+    #[test]
+    fn rigel_console_parses_kh_mh_units_and_temp_wattage_summary_rows() {
+        let mut inner = MinerInner::default();
+
+        // kH/s warmup reading converts cleanly to MH/s (950.0 kH/s = 0.95 MH/s)
+        parse_miner_log_line(
+            &mut inner,
+            "[2026-12-09 16:02:05] [kawpow] Total: 950.0 kH/s | GPU #0 54C 48W",
+        );
+        assert!((inner.hashrate_mh - 0.95).abs() < 1e-6);
+
+        // Complete KAWPOW MH/s summary row with GPU temp and wattage
+        parse_miner_log_line(
+            &mut inner,
+            "[2026-12-09 16:02:30] [kawpow] Summary: GPU #0 64C 124W | Total: 13.40 MH/s",
+        );
+        let after_summary = 0.95 * 0.70 + 13.40 * 0.30;
+        assert!((inner.hashrate_mh - after_summary).abs() < 1e-6);
+
+        // Transient per-GPU frame without summary/total/kawpow marker is ignored
+        parse_miner_log_line(&mut inner, "| GPU #0 | 64C | 81W | 1.22 MH/s |");
+        assert!((inner.hashrate_mh - after_summary).abs() < 1e-6);
+
+        // Rigel status table row with temp, power, and hashrate updates smoothed value
+        parse_miner_log_line(
+            &mut inner,
+            "| #0 | GTX 1660 SUPER | 65C | 125W | 13.60 MH/s |",
+        );
+        let expected = after_summary * 0.70 + 13.60 * 0.30;
+        assert!((inner.hashrate_mh - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rigel_console_ignores_malformed_and_partial_lines() {
+        let mut inner = MinerInner::default();
+        parse_miner_log_line(
+            &mut inner,
+            "[2026-12-09 16:02:30] [kawpow] Total: 13.20 MH/s",
+        );
+        // Reset connection flag after seeding baseline hashrate so we also verify
+        // malformed lines and "connecting..." do not spuriously mark stratum connected.
+        inner.stratum_connected = false;
+
+        for line in [
+            "",
+            "   ",
+            "MH/s",
+            "| -- MH/s |",
+            "not-a-number MH/s",
+            "[2026-12-09 16:02",
+            "[2026-12-09 16:02:31] [stratum.sealnetchain.tech:3333] connecting...",
+        ] {
+            parse_miner_log_line(&mut inner, line);
+        }
+
+        assert!((inner.hashrate_mh - 13.20).abs() < 1e-6);
+        assert_eq!(inner.accepted_shares, 0);
+        assert_eq!(inner.rejected_shares, 0);
+        assert_eq!(inner.stale_shares, 0);
+        assert!(!inner.stratum_connected);
+    }
 }

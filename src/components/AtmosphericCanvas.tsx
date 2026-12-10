@@ -35,6 +35,7 @@ interface AtmosphericCanvasProps {
   gpu: GpuDevice | null;
   networkOverview: LiveNetworkOverview | null;
   minerStatus: MinerRuntimeStatus;
+  isReconnecting?: boolean;
   friendlyError: FriendlyMinerError | null;
   minersFolder: string | null;
   settingUpMiner: string | null;
@@ -96,6 +97,7 @@ export function AtmosphericCanvas({
   gpu,
   networkOverview,
   minerStatus,
+  isReconnecting = false,
   friendlyError,
   minersFolder,
   settingUpMiner,
@@ -464,29 +466,38 @@ export function AtmosphericCanvas({
 
       {/* Main Content Area (Leaves room on right for Chain Tip Ruler) */}
       <div className="relative z-10 flex flex-1 flex-col justify-between p-5 pr-36 sm:p-6 sm:pr-44">
-        {/* Top Atmospheric Status Row + Latest Share Pill */}
+        {/* Top Atmospheric Status Row + Reconnecting / Latest Share Pill */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#07150F]/[0.92] px-3.5 py-1 text-xs">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isStartingDag
-                  ? "animate-pulse bg-[#F59E0B]"
-                  : isActiveMinting
-                    ? "animate-pulse bg-[#10B981]"
-                    : isPaused
-                      ? "bg-[#F59E0B]"
-                      : "bg-[#64748B]"
-              }`}
-            />
-            <span className="font-semibold text-[#F8FAFC]">
-              {isPaused
-                ? pauseReason || "Mining Paused"
-                : isStartingDag
-                  ? "Starting miner & building DAG..."
-                  : isActiveMinting
-                    ? `Hashing KAWPOW · ${gpuMode.toUpperCase()} Mode`
-                    : "Standing By · Ready to Earn"}
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-[#07150F]/[0.92] px-3.5 py-1 text-xs">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isStartingDag
+                    ? "animate-pulse bg-[#F59E0B]"
+                    : isActiveMinting
+                      ? "animate-pulse bg-[#10B981]"
+                      : isPaused
+                        ? "bg-[#F59E0B]"
+                        : "bg-[#64748B]"
+                }`}
+              />
+              <span className="font-semibold text-[#F8FAFC]">
+                {isPaused
+                  ? pauseReason || "Mining Paused"
+                  : isStartingDag
+                    ? "Starting miner & building DAG..."
+                    : isActiveMinting
+                      ? `Hashing KAWPOW · ${gpuMode.toUpperCase()} Mode`
+                      : "Standing By · Ready to Earn"}
+              </span>
+            </div>
+
+            {isReconnecting && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/45 bg-[#2A1D0B] px-3 py-1 text-[11px] font-semibold text-[#FDE68A]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
+                <span>Offline / Reconnecting...</span>
+              </div>
+            )}
           </div>
 
           {lastSharePill && (

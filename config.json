@@ -1,6 +1,6 @@
 {
   "appName": "SealNet Desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "network": {
     "name": "SealNet Mainnet",
     "ticker": "SLNT",
@@ -17,9 +17,9 @@
   },
   "endpoints": {
     "explorerBaseUrl": "https://explorer.sealnetchain.tech",
-    "addressInfoPath": "/api/v1/address/{address}",
-    "addressTxHistoryPath": "/api/v1/address/{address}/txs",
-    "txDetailPath": "/api/v1/tx/{txid}",
+    "addressInfoPath": "/api/search/{address}",
+    "addressTxHistoryPath": "/api/search/{address}",
+    "txDetailPath": "/api/search/{txid}",
     "txBroadcastPath": "/api/tx/broadcast",
     "poolBaseUrl": "https://pool.sealnetchain.tech",
     "poolStatsPath": "/api/stats",

@@ -194,7 +194,18 @@ export function WalletTab({
     if (!activeWallet) return;
     setLoadingExplorer(true);
     const data = await fetchWalletExplorerState(activeWallet.address, config);
-    setExplorerState(data);
+    setExplorerState((prev) => {
+      if (!prev || prev.address !== data.address) {
+        return data;
+      }
+      if (!data.explorerReachable) {
+        return { ...prev, error: data.error };
+      }
+      return {
+        ...data,
+        blockHeight: data.blockHeight > 0 ? data.blockHeight : prev.blockHeight,
+      };
+    });
     onExplorerStateChanged?.(data);
     setLoadingExplorer(false);
   }, [activeWallet, config, onExplorerStateChanged]);

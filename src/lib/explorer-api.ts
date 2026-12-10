@@ -48,6 +48,7 @@ export interface WalletExplorerState {
 
 export interface PoolTrackerState {
   poolReachable: boolean;
+  minerReachable?: boolean;
   estimatedDailySlnt: number;
   unpaidBalanceSlnt: number;
   payoutThresholdSlnt: number;
@@ -117,15 +118,22 @@ async function smartHttp(
   }
 
   const targetUrl = toBrowserProxyUrl(url);
-  const res = await fetch(targetUrl, {
-    method,
-    cache: "no-store",
-    headers:
-      method === "POST" ? { "Content-Type": "application/json" } : undefined,
-    body: options?.body,
-  });
-  const body = await res.text();
-  return { status: res.status, ok: res.ok, body };
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetch(targetUrl, {
+      method,
+      cache: "no-store",
+      signal: controller.signal,
+      headers:
+        method === "POST" ? { "Content-Type": "application/json" } : undefined,
+      body: options?.body,
+    });
+    const body = await res.text();
+    return { status: res.status, ok: res.ok, body };
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
 }
 
 function deriveKawpowNetHashMh(difficulty: number, blockTimeSec = 60): number {
@@ -141,14 +149,20 @@ export async function fetchLiveNetworkOverview(
     "/api/overview",
     {}
   );
+  const explorerStatsUrl = buildUrl(
+    config.endpoints.explorerBaseUrl,
+    "/api/stats",
+    {}
+  );
   const statsUrl = buildUrl(
     config.endpoints.poolBaseUrl,
     config.endpoints.poolStatsPath,
     {}
   );
 
-  const [overviewRes, statsRes] = await Promise.all([
+  const [overviewRes, explorerStatsRes, statsRes] = await Promise.all([
     smartHttp(overviewUrl).catch(() => null),
+    smartHttp(explorerStatsUrl).catch(() => null),
     smartHttp(statsUrl).catch(() => null),
   ]);
 
@@ -171,6 +185,24 @@ export async function fetchLiveNetworkOverview(
     }
   }
 
+  if (explorerStatsRes?.ok) {
+    try {
+      const es = JSON.parse(explorerStatsRes.body) as Record<string, unknown>;
+      if (!blockHeight) blockHeight = Number(es.height ?? es.blocks ?? 0) || 0;
+      if (!difficulty) difficulty = Number(es.difficulty ?? 0) || 0;
+      const rawExpNet = Number(es.networkHashrate ?? es.networkhashps ?? 0);
+      if (rawExpNet > 0) {
+        networkHashrateMh =
+          rawExpNet > 10_000 ? rawExpNet / 1_000_000 : rawExpNet;
+      }
+      if (blockHeight > 0 || difficulty > 0 || networkHashrateMh > 0) {
+        isLive = true;
+      }
+    } catch {
+      // Ignore parse error
+    }
+  }
+
   if (statsRes?.ok) {
     try {
       const st = JSON.parse(statsRes.body) as Record<string, unknown>;
@@ -179,7 +211,9 @@ export async function fetchLiveNetworkOverview(
       if (!difficulty) difficulty = Number(st.difficulty ?? 0) || 0;
       const rawNet = Number(st.networkHashrate ?? 0);
       const rawPool = Number(st.poolHashrate ?? st.hashrate ?? 0);
-      networkHashrateMh = rawNet > 10_000 ? rawNet / 1_000_000 : rawNet;
+      if (networkHashrateMh <= 0 && rawNet > 0) {
+        networkHashrateMh = rawNet > 10_000 ? rawNet / 1_000_000 : rawNet;
+      }
       poolHashrateMh = rawPool > 10_000 ? rawPool / 1_000_000 : rawPool;
       activeMiners = Number(st.miners ?? 0) || 0;
       activeWorkers = Number(st.workers ?? 0) || 0;
@@ -236,11 +270,6 @@ export async function fetchWalletExplorerState(
   address: string,
   config: SealNetAppConfig
 ): Promise<WalletExplorerState> {
-  const v1Url = buildUrl(
-    config.endpoints.explorerBaseUrl,
-    config.endpoints.addressInfoPath,
-    { address }
-  );
   const searchUrl = buildUrl(
     config.endpoints.explorerBaseUrl,
     "/api/search/{address}",
@@ -253,13 +282,12 @@ export async function fetchWalletExplorerState(
   );
 
   try {
-    const [v1Res, overviewRes] = await Promise.all([
-      smartHttp(v1Url).catch(() => null),
+    const [searchRes, overviewRes] = await Promise.all([
+      smartHttp(searchUrl).catch(() => null),
       smartHttp(overviewUrl).catch(() => null),
     ]);
 
     let blockHeight = 0;
-    let explorerReachable = Boolean(overviewRes?.ok);
     if (overviewRes?.ok) {
       try {
         const ov = JSON.parse(overviewRes.body) as Record<string, unknown>;
@@ -269,45 +297,8 @@ export async function fetchWalletExplorerState(
       }
     }
 
-    // Path A: Full /api/v1/address/:address endpoint
-    if (v1Res?.ok) {
-      explorerReachable = true;
-      const data = JSON.parse(v1Res.body) as {
-        balance_slnt?: number;
-        received_slnt?: number;
-        sent_slnt?: number;
-        asset_balances?: AssetBalanceItem[];
-        utxos?: ExplorerUtxo[];
-        transactions?: WalletTxHistoryItem[];
-        tx_count?: number;
-      };
-      const assetBalances = Array.isArray(data.asset_balances)
-        ? data.asset_balances
-        : [];
-      const sealgoldEntry = assetBalances.find(
-        (a) =>
-          a.name.toUpperCase() === config.network.secondaryAsset.toUpperCase()
-      );
-      return {
-        address,
-        balanceSlnt: Number(data.balance_slnt ?? 0),
-        receivedSlnt: Number(data.received_slnt ?? 0),
-        sentSlnt: Number(data.sent_slnt ?? 0),
-        sealgoldBalance: Number(sealgoldEntry?.balance ?? 0),
-        assetBalances,
-        utxos: Array.isArray(data.utxos) ? data.utxos : [],
-        transactions: Array.isArray(data.transactions) ? data.transactions : [],
-        txCount: Number(data.tx_count ?? 0),
-        blockHeight,
-        explorerReachable: true,
-        lastSyncedAt: new Date().toISOString(),
-      };
-    }
-
-    // Path B: Live explorer /api/search/:address endpoint
-    const searchRes = await smartHttp(searchUrl).catch(() => null);
+    // Query live explorer /api/search/:address directly (avoids 404 on /api/v1/address/:address)
     if (searchRes?.ok) {
-      explorerReachable = true;
       const parsed = JSON.parse(searchRes.body) as {
         type?: string;
         data?: {
@@ -433,7 +424,8 @@ export async function fetchWalletExplorerState(
       };
     }
 
-    // If overview succeeded and address returned 404 (brand-new unused address), it's still online!
+    // Only treat as reachable if an address endpoint actually succeeded;
+    // otherwise signal failure so caller preserves last-known-good balances.
     return {
       address,
       balanceSlnt: 0,
@@ -445,8 +437,9 @@ export async function fetchWalletExplorerState(
       transactions: [],
       txCount: 0,
       blockHeight,
-      explorerReachable,
+      explorerReachable: false,
       lastSyncedAt: new Date().toISOString(),
+      error: "Address endpoint temporarily unavailable",
     };
   } catch (err) {
     return {
@@ -556,35 +549,26 @@ export async function fetchPoolTrackerState(
     let activeMiners = 0;
     let activeWorkers = 0;
     let poolReachable = false;
-
-    if (statsRes?.ok) {
-      poolReachable = true;
-      const s = JSON.parse(statsRes.body) as Record<string, unknown>;
-      const rawPoolHash = Number(
-        s.poolHashrate ?? s.hashrate ?? s.pool_hashrate_mh ?? 0
-      );
-      const rawNetHash = Number(s.networkHashrate ?? 0);
-      poolHashrateMh =
-        rawPoolHash > 10_000 ? rawPoolHash / 1_000_000 : rawPoolHash;
-      networkHashrateMh =
-        rawNetHash > 10_000 ? rawNetHash / 1_000_000 : rawNetHash;
-      networkDifficulty = Number(s.difficulty ?? s.networkDifficulty ?? 0);
-      blockRewardSlnt = Number(s.blockReward ?? 5) || 5;
-      blockHeight = Number(s.height ?? 0) || 0;
-      activeMiners = Number(s.miners ?? 0) || 0;
-      activeWorkers = Number(s.workers ?? 0) || 0;
-    }
-
-    let unpaidBalanceSlnt = 0;
-    let confirmedPayoutsSlnt = 0;
+    let minerReachable = false;
     let payoutThresholdSlnt = config.miner.payoutThresholdSlnt ?? 5;
-    let minerHashrateMh = 0;
-    let workersOnline = 0;
-    let apiDailySlnt = 0;
 
     if (statsRes?.ok) {
       try {
         const s = JSON.parse(statsRes.body) as Record<string, unknown>;
+        poolReachable = true;
+        const rawPoolHash = Number(
+          s.poolHashrate ?? s.hashrate ?? s.pool_hashrate_mh ?? 0
+        );
+        const rawNetHash = Number(s.networkHashrate ?? 0);
+        poolHashrateMh =
+          rawPoolHash > 10_000 ? rawPoolHash / 1_000_000 : rawPoolHash;
+        networkHashrateMh =
+          rawNetHash > 10_000 ? rawNetHash / 1_000_000 : rawNetHash;
+        networkDifficulty = Number(s.difficulty ?? s.networkDifficulty ?? 0);
+        blockRewardSlnt = Number(s.blockReward ?? 5) || 5;
+        blockHeight = Number(s.height ?? 0) || 0;
+        activeMiners = Number(s.miners ?? 0) || 0;
+        activeWorkers = Number(s.workers ?? 0) || 0;
         const rawThreshold = Number(
           s.payoutThreshold ?? s.minPayout ?? s.payout_threshold ?? 0
         );
@@ -592,32 +576,43 @@ export async function fetchPoolTrackerState(
           payoutThresholdSlnt = rawThreshold;
         }
       } catch {
-        // Ignore threshold parse failure
+        // Ignore malformed stats JSON
       }
     }
 
+    let unpaidBalanceSlnt = 0;
+    let confirmedPayoutsSlnt = 0;
+    let minerHashrateMh = 0;
+    let workersOnline = 0;
+    let apiDailySlnt = 0;
+
     if (minerRes?.ok) {
-      poolReachable = true;
-      const m = JSON.parse(minerRes.body) as Record<string, unknown>;
-      unpaidBalanceSlnt = Number(
-        m.unpaid ?? m.balance ?? m.unpaidBalance ?? m.pending ?? 0
-      );
-      confirmedPayoutsSlnt = Number(
-        m.paid ?? m.totalPaid ?? m.confirmedPayouts ?? m.payouts ?? 0
-      );
-      const rawMinerThreshold = Number(
-        m.payoutThreshold ?? m.minPayout ?? m.threshold ?? 0
-      );
-      if (Number.isFinite(rawMinerThreshold) && rawMinerThreshold > 0) {
-        payoutThresholdSlnt = rawMinerThreshold;
+      try {
+        const m = JSON.parse(minerRes.body) as Record<string, unknown>;
+        poolReachable = true;
+        minerReachable = true;
+        unpaidBalanceSlnt = Number(
+          m.unpaid ?? m.balance ?? m.unpaidBalance ?? m.pending ?? 0
+        );
+        confirmedPayoutsSlnt = Number(
+          m.paid ?? m.totalPaid ?? m.confirmedPayouts ?? m.payouts ?? 0
+        );
+        const rawMinerThreshold = Number(
+          m.payoutThreshold ?? m.minPayout ?? m.threshold ?? 0
+        );
+        if (Number.isFinite(rawMinerThreshold) && rawMinerThreshold > 0) {
+          payoutThresholdSlnt = rawMinerThreshold;
+        }
+        const rawMinerHash = Number(
+          m.hashrate ?? m.hashrateMh ?? m.currentHashrate ?? 0
+        );
+        minerHashrateMh =
+          rawMinerHash > 10_000 ? rawMinerHash / 1_000_000 : rawMinerHash;
+        workersOnline = Number(m.workersOnline ?? m.workers ?? 0);
+        apiDailySlnt = Number(m.estimatedDailySlnt ?? m.dailyEarnings ?? 0);
+      } catch {
+        // Ignore malformed miner JSON
       }
-      const rawMinerHash = Number(
-        m.hashrate ?? m.hashrateMh ?? m.currentHashrate ?? 0
-      );
-      minerHashrateMh =
-        rawMinerHash > 10_000 ? rawMinerHash / 1_000_000 : rawMinerHash;
-      workersOnline = Number(m.workersOnline ?? m.workers ?? 0);
-      apiDailySlnt = Number(m.estimatedDailySlnt ?? m.dailyEarnings ?? 0);
     }
 
     if (networkHashrateMh <= 0 && networkDifficulty > 0) {
@@ -625,25 +620,17 @@ export async function fetchPoolTrackerState(
     }
 
     const effectiveHashMh =
-      minerHashrateMh > 0 ? minerHashrateMh : localHashrateMh;
+      localHashrateMh > 0 ? localHashrateMh : minerHashrateMh;
     let estimatedDailySlnt = apiDailySlnt;
-    if (estimatedDailySlnt <= 0 && effectiveHashMh > 0) {
+    if (estimatedDailySlnt <= 0 && effectiveHashMh > 0 && networkHashrateMh > 0) {
       const blocksPerDay = 1440;
-      if (networkHashrateMh > 0) {
-        estimatedDailySlnt =
-          (effectiveHashMh / (networkHashrateMh + effectiveHashMh)) *
-          blocksPerDay *
-          blockRewardSlnt;
-      } else if (poolHashrateMh > 0) {
-        estimatedDailySlnt =
-          (effectiveHashMh / (poolHashrateMh + effectiveHashMh)) *
-          blocksPerDay *
-          blockRewardSlnt;
-      }
+      estimatedDailySlnt =
+        (effectiveHashMh / networkHashrateMh) * blocksPerDay * blockRewardSlnt;
     }
 
     return {
       poolReachable,
+      minerReachable,
       estimatedDailySlnt: Number.isFinite(estimatedDailySlnt)
         ? estimatedDailySlnt
         : 0,
@@ -670,6 +657,7 @@ export async function fetchPoolTrackerState(
   } catch (err) {
     return {
       poolReachable: false,
+      minerReachable: false,
       estimatedDailySlnt: 0,
       unpaidBalanceSlnt: 0,
       payoutThresholdSlnt: config.miner.payoutThresholdSlnt ?? 5,

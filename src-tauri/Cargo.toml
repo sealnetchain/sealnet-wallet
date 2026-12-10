@@ -1,6 +1,6 @@
 [package]
 name = "sealnet-desktop"
-version = "1.0.1"
+version = "1.0.2"
 description = "Open-source SealNet Desktop App (Easy Wallet + Home PC Miner)"
 authors = ["SealNet Network <support@sealnetchain.tech>"]
 license = "MIT"

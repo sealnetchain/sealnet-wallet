@@ -86,7 +86,7 @@ pub async fn http_request(input: HttpRequestInput) -> Result<HttpResponseOutput,
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("SealNet-Desktop/1.0.0")
+        .user_agent(concat!("SealNet-Desktop/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
