@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
@@ -61,6 +62,27 @@ fn vault_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("encrypted_vault.json"))
 }
 
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("{name}.tmp"),
+        None => "encrypted_vault.json.tmp".to_string(),
+    };
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to save vault: {err}"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn save_encrypted_vault(app: AppHandle, vault_json: String) -> Result<(), String> {
     let secret_buf = Zeroizing::new(vault_json);
@@ -70,7 +92,7 @@ pub fn save_encrypted_vault(app: AppHandle, vault_json: String) -> Result<(), St
     serde_json::from_str::<serde_json::Value>(&secret_buf)
         .map_err(|_| "Invalid encrypted vault JSON format.".to_string())?;
     let path = vault_file_path(&app)?;
-    fs::write(path, secret_buf.as_bytes()).map_err(|e| format!("Failed to save vault: {e}"))
+    write_bytes_atomic(&path, secret_buf.as_bytes())
 }
 
 #[tauri::command]
@@ -213,5 +235,42 @@ pub fn export_encrypted_backup_file(
             saved: false,
             path: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_bytes_atomic;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn write_bytes_atomic_creates_and_replaces_without_leftover_tmp() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sealnet_vault_test_{nonce}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("encrypted_vault.json");
+        let tmp = dir.join("encrypted_vault.json.tmp");
+
+        write_bytes_atomic(&target, br#"{"version":1,"step":"initial"}"#)
+            .expect("initial atomic write");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read initial"),
+            r#"{"version":1,"step":"initial"}"#
+        );
+        assert!(!tmp.exists(), "tmp file must be moved away");
+
+        write_bytes_atomic(&target, br#"{"version":1,"step":"updated"}"#)
+            .expect("replacement atomic write");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read updated"),
+            r#"{"version":1,"step":"updated"}"#
+        );
+        assert!(!tmp.exists(), "tmp file must not remain after replace");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

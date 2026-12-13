@@ -64,6 +64,11 @@ export interface MinerRuntimeStatus {
   friendlyError?: FriendlyMinerError | null;
 }
 
+export interface NvidiaGpuTarget {
+  nvidiaIndex: number;
+  defaultTdpWatts?: number | null;
+}
+
 export interface MinerLaunchCommand {
   backend: MinerBackend;
   displayName: string;
@@ -72,6 +77,8 @@ export interface MinerLaunchCommand {
   cliPreview: string;
   powerMode: IntensityPreset;
   defaultTdpWatts?: number;
+  nvidiaGpuTargets?: NvidiaGpuTarget[];
+  hardwarePowerLimitActive?: boolean;
 }
 
 export function filterDiscreteGpus(
@@ -103,8 +110,21 @@ export function selectOptimalMinerBackend(
 }
 
 const BLOCKED_EXTRA_FLAG_NAMES = new Set([
+  "-c",
+  "--config",
+  "-o",
+  "--url",
+  "-u",
+  "--user",
+  "-p",
+  "--pass",
+  "-w",
+  "--worker",
+  "--coin",
   "--api-bind",
   "--api_listen",
+  "--api-port",
+  "--api_port",
   "--http_address",
   "--http_host",
   "--http_listen",
@@ -116,6 +136,8 @@ const BLOCKED_EXTRA_FLAG_NAMES = new Set([
   "--watchdog-script",
   "--exec",
 ]);
+
+const VALUE_TAKING_BLOCKED_SHORT_FLAGS = /^-[couwp]/i;
 
 const STRATUM_URL_RE =
   /^(?:stratum\+tcp|stratum\+ssl|stratum\+tls|stratum2\+tcp|tcp|ssl):\/\/[A-Za-z0-9.\-:]+(?::\d{1,5})?(?:\/[^\s"'`$&|;<>]*)?$/i;
@@ -142,7 +164,10 @@ export function sanitizeExtraCliFlags(extraFlags?: string): string[] {
     }
     const eqIdx = token.indexOf("=");
     const flagName = (eqIdx >= 0 ? token.slice(0, eqIdx) : token).toLowerCase();
-    if (BLOCKED_EXTRA_FLAG_NAMES.has(flagName)) {
+    if (
+      BLOCKED_EXTRA_FLAG_NAMES.has(flagName) ||
+      (eqIdx < 0 && VALUE_TAKING_BLOCKED_SHORT_FLAGS.test(flagName) && flagName.length > 2)
+    ) {
       if (eqIdx < 0 && i + 1 < rawTokens.length && !rawTokens[i + 1].startsWith("-")) {
         i += 1;
       }
@@ -228,6 +253,17 @@ export function buildMinerLaunchCommand(params: {
       ? primaryActive.defaultTdpWatts
       : undefined;
 
+  const allNvidiaAll = allGpus.filter((g) => g.brand === "NVIDIA");
+  const activeNvidiaAll = activeGpus.filter((g) => g.brand === "NVIDIA");
+  const nvidiaGpuTargets: NvidiaGpuTarget[] = activeNvidiaAll.map((g) => {
+    const relIdx = allNvidiaAll.findIndex((c) => c.index === g.index);
+    return {
+      nvidiaIndex: relIdx >= 0 ? relIdx : g.index,
+      defaultTdpWatts:
+        g.defaultTdpWatts && g.defaultTdpWatts >= 60 ? g.defaultTdpWatts : null,
+    };
+  });
+
   if (backend === "rigel") {
     const bin = isWindows
       ? config.miner.binaries.rigel.windows
@@ -242,15 +278,23 @@ export function buildMinerLaunchCommand(params: {
       "-p",
       "x",
     ];
-    const allNvidia = allGpus.filter((g) => g.brand === "NVIDIA");
-    const activeNvidia = activeGpus.filter((g) => g.brand === "NVIDIA");
-    const targetGpus = activeNvidia.length > 0 ? activeNvidia : activeGpus;
+    const targetGpus = activeNvidiaAll.length > 0 ? activeNvidiaAll : activeGpus;
 
     const deviceArgs =
-      allNvidia.length > 1 &&
-      activeNvidia.length > 0 &&
-      activeNvidia.length < allNvidia.length
-        ? ["-d", activeNvidia.map((g) => g.index).join(",")]
+      allNvidiaAll.length > 1 &&
+      activeNvidiaAll.length > 0 &&
+      activeNvidiaAll.length < allNvidiaAll.length
+        ? [
+            "-d",
+            activeNvidiaAll
+              .map((g) =>
+                Math.max(
+                  0,
+                  allNvidiaAll.findIndex((candidate) => candidate.index === g.index)
+                )
+              )
+              .join(","),
+          ]
         : [];
 
     let plArgs: string[] = [];
@@ -332,6 +376,8 @@ export function buildMinerLaunchCommand(params: {
       cliPreview: `rigel ${baseArgs.join(" ")}`,
       powerMode: intensity,
       defaultTdpWatts,
+      nvidiaGpuTargets,
+      hardwarePowerLimitActive: plArgs.length > 0,
     };
   }
 
@@ -380,6 +426,8 @@ export function buildMinerLaunchCommand(params: {
       cliPreview: `teamredminer ${baseArgs.join(" ")}`,
       powerMode: intensity,
       defaultTdpWatts,
+      nvidiaGpuTargets: [],
+      hardwarePowerLimitActive: false,
     };
   }
 
@@ -394,13 +442,25 @@ export function buildMinerLaunchCommand(params: {
     activeGpus.length < allGpus.length
       ? ["--devices", activeGpus.map((g) => g.index).join(",")]
       : [];
-  const ecoPl = computeGpuPowerTargetWatts("eco", primaryActive) ?? 75;
-  const balancedPl = computeGpuPowerTargetWatts("balanced", primaryActive) ?? 106;
+  const bzTargetGpus =
+    activeGpus.length > 0 ? activeGpus : primaryActive ? [primaryActive] : [];
+  const bzEcoPls =
+    bzTargetGpus.length > 0
+      ? bzTargetGpus.map((g) =>
+          String(computeGpuPowerTargetWatts("eco", g) ?? 75)
+        )
+      : ["75"];
+  const bzBalancedPls =
+    bzTargetGpus.length > 0
+      ? bzTargetGpus.map((g) =>
+          String(computeGpuPowerTargetWatts("balanced", g) ?? 106)
+        )
+      : ["106"];
   const intensityArgs =
     intensity === "eco"
-      ? ["--oc_power_limit", String(ecoPl), "--intensity", "16", "--temp_stop", "73"]
+      ? ["--oc_power_limit", ...bzEcoPls, "--intensity", "16", "--temp_stop", "73"]
       : intensity === "balanced"
-        ? ["--oc_power_limit", String(balancedPl), "--intensity", "27", "--temp_stop", "82"]
+        ? ["--oc_power_limit", ...bzBalancedPls, "--intensity", "27", "--temp_stop", "82"]
         : ["--intensity", "32", "--temp_stop", "88"];
   const apiArgs = [
     "--http_enabled",
@@ -419,6 +479,11 @@ export function buildMinerLaunchCommand(params: {
     cliPreview: `bzminer ${baseArgs.join(" ")}`,
     powerMode: intensity,
     defaultTdpWatts,
+    nvidiaGpuTargets,
+    hardwarePowerLimitActive:
+      intensity === "eco" ||
+      intensity === "balanced" ||
+      nvidiaGpuTargets.some((g) => (g.defaultTdpWatts ?? 0) >= 60),
   };
 }
 
@@ -596,6 +661,8 @@ export async function startNativeMiner(params: {
       gamingProcesses: params.gamingProcesses,
       powerMode: params.launch.powerMode,
       defaultTdpWatts: params.launch.defaultTdpWatts ?? null,
+      nvidiaGpuTargets: params.launch.nvidiaGpuTargets ?? [],
+      hardwarePowerLimitActive: Boolean(params.launch.hardwarePowerLimitActive),
     },
   });
 }

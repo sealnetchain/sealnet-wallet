@@ -44,14 +44,12 @@ export async function installAppUpdate(
   update: Update,
   onProgress?: (percent: number | null) => void
 ): Promise<void> {
-  // Critical Windows safeguard: stop any running miner sidecar so
-  // rigel.exe / teamredminer.exe / bzminer.exe never locks files during update.
-  await stopNativeMiner().catch(() => undefined);
-
   let contentLength = 0;
   let downloadedBytes = 0;
 
-  await update.downloadAndInstall((event: DownloadEvent) => {
+  // Download and verify the signed update package BEFORE stopping any active miner,
+  // so offline or failed downloads never interrupt ongoing mining.
+  await update.download((event: DownloadEvent) => {
     if (event.event === "Started") {
       contentLength = event.data.contentLength ?? 0;
       downloadedBytes = 0;
@@ -72,5 +70,9 @@ export async function installAppUpdate(
     }
   });
 
-  await relaunch();
+  // Critical Windows safeguard: stop any running miner sidecar right before install
+  // so rigel.exe / teamredminer.exe / bzminer.exe never locks files during NSIS update.
+  await stopNativeMiner().catch(() => undefined);
+  await update.install();
+  await relaunch().catch(() => undefined);
 }

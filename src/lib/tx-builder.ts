@@ -15,8 +15,52 @@ export interface ExplorerUtxo {
   script: string;
   satoshis: number;
   height: number;
+  confirmations?: number;
+  isCoinbase?: boolean;
   assetName?: string;
   amount?: number;
+}
+
+export const COINBASE_MATURITY_BLOCKS = 100;
+
+function isUtxoSpendable(utxo: ExplorerUtxo): boolean {
+  if (typeof utxo.confirmations === "number" && utxo.confirmations < 1) {
+    return false;
+  }
+  if (utxo.isCoinbase && (utxo.confirmations ?? 0) < COINBASE_MATURITY_BLOCKS) {
+    return false;
+  }
+  return true;
+}
+
+function summarizeLockedBalanceNote(
+  lockedUtxos: ExplorerUtxo[],
+  isAsset: boolean,
+  assetLabel: string
+): string | null {
+  let immatureCoinbase = 0;
+  let unconfirmed = 0;
+  for (const u of lockedUtxos) {
+    const val = isAsset ? u.amount ?? 0 : u.satoshis / SATOSHIS_PER_COIN;
+    if (val <= 0) continue;
+    if (u.isCoinbase && (u.confirmations ?? 0) < COINBASE_MATURITY_BLOCKS) {
+      immatureCoinbase += val;
+    } else if (typeof u.confirmations === "number" && u.confirmations < 1) {
+      unconfirmed += val;
+    }
+  }
+  const parts: string[] = [];
+  if (immatureCoinbase > 0) {
+    parts.push(
+      `${immatureCoinbase.toFixed(isAsset ? 4 : 8)} ${assetLabel} in immature block rewards (mined rewards require ${COINBASE_MATURITY_BLOCKS} confirmations to mature)`
+    );
+  }
+  if (unconfirmed > 0) {
+    parts.push(
+      `${unconfirmed.toFixed(isAsset ? 4 : 8)} ${assetLabel} pending 1st confirmation`
+    );
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
 }
 
 export interface SignedTransactionResult {
@@ -66,8 +110,43 @@ function assertValidUtxoRef(utxo: ExplorerUtxo): void {
   }
 }
 
-function estimateTxSize(inputCount: number, outputCount: number): number {
-  return inputCount * 148 + outputCount * 34 + 10;
+export function estimateAssetOutputBytes(assetName: string): number {
+  const nameLen = Buffer.from(assetName, "ascii").length;
+  const payloadLen = 3 + 1 + 1 + nameLen + 8; // "rvn" + "t" + len + name + uint64_le
+  const pushOpLen = payloadLen < 0x4c ? 1 : 2;
+  const scriptLen = 25 + 1 + pushOpLen + payloadLen; // P2PKH (25B) + OP_RVN_ASSET (1B)
+  const varintLen = scriptLen < 0xfd ? 1 : 3;
+  return 8 + varintLen + scriptLen;
+}
+
+export function estimateTxSize(
+  inputCount: number,
+  outputCount: number,
+  explicitOutputsBytes?: number
+): number {
+  const outputsBytes = explicitOutputsBytes ?? outputCount * 34;
+  return inputCount * 148 + outputsBytes + 10;
+}
+
+export function estimateMaxSendableSlnt(
+  utxos: ExplorerUtxo[],
+  feeRateSatPerByte = DEFAULT_CONFIG.network.defaultFeeRateSatPerByte
+): number {
+  const spendable = utxos.filter(
+    (u) =>
+      !u.assetName &&
+      Number.isSafeInteger(u.satoshis) &&
+      u.satoshis > 0 &&
+      TXID_HEX_RE.test(u.txid) &&
+      Number.isInteger(u.outputIndex) &&
+      u.outputIndex >= 0 &&
+      isUtxoSpendable(u)
+  );
+  if (spendable.length === 0) return 0;
+  const totalSat = spendable.reduce((sum, u) => sum + u.satoshis, 0);
+  const feeSat = estimateTxSize(spendable.length, 2) * feeRateSatPerByte;
+  const sendableSat = Math.max(0, totalSat - feeSat);
+  return Number((sendableSat / SATOSHIS_PER_COIN).toFixed(8));
 }
 
 function buildP2pkhScript(address: string): Buffer {
@@ -179,19 +258,25 @@ export function buildAndSignSlntTransaction(params: {
   assertValidFeeRate(feeRateSatPerByte);
 
   const targetSat = toSatoshis(amountSlnt);
-  const spendableSlnt = utxos
-    .filter(
-      (u) =>
-        !u.assetName &&
-        Number.isSafeInteger(u.satoshis) &&
-        u.satoshis > 0 &&
-        TXID_HEX_RE.test(u.txid) &&
-        Number.isInteger(u.outputIndex) &&
-        u.outputIndex >= 0
-    )
+  const matchingSlnt = utxos.filter(
+    (u) =>
+      !u.assetName &&
+      Number.isSafeInteger(u.satoshis) &&
+      u.satoshis > 0 &&
+      TXID_HEX_RE.test(u.txid) &&
+      Number.isInteger(u.outputIndex) &&
+      u.outputIndex >= 0
+  );
+  const spendableSlnt = matchingSlnt
+    .filter(isUtxoSpendable)
     .sort((a, b) => b.satoshis - a.satoshis);
+  const lockedSlnt = matchingSlnt.filter((u) => !isUtxoSpendable(u));
 
   if (spendableSlnt.length === 0) {
+    const lockedNote = summarizeLockedBalanceNote(lockedSlnt, false, "SLNT");
+    if (lockedNote) {
+      throw new Error(`No spendable SLNT UTXOs yet: ${lockedNote}.`);
+    }
     throw new Error("No spendable SLNT UTXOs available for this address.");
   }
 
@@ -210,8 +295,11 @@ export function buildAndSignSlntTransaction(params: {
 
   if (totalIn < targetSat + estimatedFee) {
     const maxAvail = Math.max(0, totalIn - estimatedFee) / SATOSHIS_PER_COIN;
+    const lockedNote = summarizeLockedBalanceNote(lockedSlnt, false, "SLNT");
     throw new Error(
-      `Insufficient SLNT balance including network fee. Max sendable: ${maxAvail.toFixed(8)} SLNT.`
+      `Insufficient SLNT balance including network fee. Max sendable: ${maxAvail.toFixed(8)} SLNT.${
+        lockedNote ? ` (${lockedNote}.)` : ""
+      }`
     );
   }
 
@@ -278,18 +366,24 @@ export function buildAndSignAssetTransaction(params: {
   assertValidFeeRate(feeRateSatPerByte);
 
   const targetAssetSat = toSatoshis(amountAsset);
-  const assetUtxos = utxos
-    .filter(
-      (u) =>
-        u.assetName === assetName &&
-        (u.amount ?? 0) > 0 &&
-        TXID_HEX_RE.test(u.txid) &&
-        Number.isInteger(u.outputIndex) &&
-        u.outputIndex >= 0
-    )
+  const matchingAssets = utxos.filter(
+    (u) =>
+      u.assetName === assetName &&
+      (u.amount ?? 0) > 0 &&
+      TXID_HEX_RE.test(u.txid) &&
+      Number.isInteger(u.outputIndex) &&
+      u.outputIndex >= 0
+  );
+  const assetUtxos = matchingAssets
+    .filter(isUtxoSpendable)
     .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+  const lockedAssets = matchingAssets.filter((u) => !isUtxoSpendable(u));
 
   if (assetUtxos.length === 0) {
+    const lockedNote = summarizeLockedBalanceNote(lockedAssets, true, assetName);
+    if (lockedNote) {
+      throw new Error(`No spendable ${assetName} UTXOs yet: ${lockedNote}.`);
+    }
     throw new Error(`No spendable ${assetName} UTXOs found on this address.`);
   }
 
@@ -302,43 +396,58 @@ export function buildAndSignAssetTransaction(params: {
   }
 
   if (assetInSat < targetAssetSat) {
+    const lockedNote = summarizeLockedBalanceNote(lockedAssets, true, assetName);
     throw new Error(
-      `Insufficient ${assetName} balance (${(assetInSat / SATOSHIS_PER_COIN).toFixed(8)} available).`
+      `Insufficient ${assetName} balance (${(assetInSat / SATOSHIS_PER_COIN).toFixed(8)} available).${
+        lockedNote ? ` (${lockedNote}.)` : ""
+      }`
     );
   }
 
   const assetChangeSat = assetInSat - targetAssetSat;
   const outputCount = assetChangeSat > 0 ? 3 : 2; // asset out + optional asset change + SLNT change
+  const assetOutBytes = estimateAssetOutputBytes(assetName);
+  const assetOutputsBytes =
+    assetOutBytes + (assetChangeSat > 0 ? assetOutBytes : 0) + 34;
 
-  const slntUtxos = utxos
-    .filter(
-      (u) =>
-        !u.assetName &&
-        Number.isSafeInteger(u.satoshis) &&
-        u.satoshis > 0 &&
-        TXID_HEX_RE.test(u.txid) &&
-        Number.isInteger(u.outputIndex) &&
-        u.outputIndex >= 0
-    )
+  const matchingSlntForGas = utxos.filter(
+    (u) =>
+      !u.assetName &&
+      Number.isSafeInteger(u.satoshis) &&
+      u.satoshis > 0 &&
+      TXID_HEX_RE.test(u.txid) &&
+      Number.isInteger(u.outputIndex) &&
+      u.outputIndex >= 0
+  );
+  const slntUtxos = matchingSlntForGas
+    .filter(isUtxoSpendable)
     .sort((a, b) => b.satoshis - a.satoshis);
+  const lockedGasSlnt = matchingSlntForGas.filter((u) => !isUtxoSpendable(u));
 
   const selectedSlnt: ExplorerUtxo[] = [];
   let slntInSat = 0;
   let estimatedFee =
-    estimateTxSize(selectedAssets.length + 1, outputCount) * feeRateSatPerByte;
+    estimateTxSize(selectedAssets.length + 1, outputCount, assetOutputsBytes) *
+    feeRateSatPerByte;
 
   for (const u of slntUtxos) {
     selectedSlnt.push(u);
     slntInSat += u.satoshis;
     estimatedFee =
-      estimateTxSize(selectedAssets.length + selectedSlnt.length, outputCount) *
-      feeRateSatPerByte;
+      estimateTxSize(
+        selectedAssets.length + selectedSlnt.length,
+        outputCount,
+        assetOutputsBytes
+      ) * feeRateSatPerByte;
     if (slntInSat >= estimatedFee) break;
   }
 
   if (slntInSat < estimatedFee) {
+    const lockedNote = summarizeLockedBalanceNote(lockedGasSlnt, false, "SLNT");
     throw new Error(
-      `Insufficient SLNT gas to pay the network fee (${(estimatedFee / SATOSHIS_PER_COIN).toFixed(6)} SLNT needed).`
+      `Insufficient SLNT gas to pay the network fee (${(estimatedFee / SATOSHIS_PER_COIN).toFixed(6)} SLNT needed).${
+        lockedNote ? ` (${lockedNote}.)` : ""
+      }`
     );
   }
 

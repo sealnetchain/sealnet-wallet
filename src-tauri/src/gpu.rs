@@ -1,3 +1,5 @@
+use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
+use nvml_wrapper::Nvml;
 use serde::Serialize;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -43,7 +45,108 @@ fn parse_f64(raw: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn detect_nvidia_gpus() -> Vec<GpuDevice> {
+fn compute_vram_gb_from_bytes(qw_memory_bytes: Option<u64>, adapter_ram_bytes: u64) -> f64 {
+    let effective_bytes = match qw_memory_bytes {
+        Some(b) if b > 0 => b,
+        _ => adapter_ram_bytes,
+    };
+    ((effective_bytes as f64) / 1_073_741_824.0 * 10.0).round() / 10.0
+}
+
+static NVML_INSTANCE: OnceLock<Option<Nvml>> = OnceLock::new();
+
+fn nvml_client() -> Option<&'static Nvml> {
+    NVML_INSTANCE.get_or_init(|| Nvml::init().ok()).as_ref()
+}
+
+fn detect_nvidia_gpus_nvml() -> Option<Vec<GpuDevice>> {
+    let nvml = nvml_client()?;
+    let count = nvml.device_count().ok()?;
+    let driver_version = nvml
+        .sys_driver_version()
+        .unwrap_or_else(|_| "NVML".to_string());
+    let mut devices = Vec::new();
+
+    for idx in 0..count {
+        let Ok(dev) = nvml.device_by_index(idx) else {
+            continue;
+        };
+        let Ok(mem) = dev.memory_info() else {
+            continue;
+        };
+        let vram_gb = ((mem.total as f64) / 1_073_741_824.0 * 10.0).round() / 10.0;
+        if vram_gb < 3.0 {
+            continue;
+        }
+
+        let model = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU #{idx}"));
+        let util = dev.utilization_rates().ok();
+        let core_load_pct = util.as_ref().map(|u| u.gpu as f64).unwrap_or(0.0);
+        let vram_load_pct = util
+            .as_ref()
+            .map(|u| u.memory as f64)
+            .unwrap_or_else(|| {
+                if mem.total > 0 {
+                    ((mem.used as f64 / mem.total as f64) * 100.0).round()
+                } else {
+                    0.0
+                }
+            });
+        let temp_c = dev
+            .temperature(TemperatureSensor::Gpu)
+            .map(|t| t as f64)
+            .unwrap_or(0.0);
+        let power_watts = dev
+            .power_usage()
+            .map(|mw| (mw as f64 / 1000.0 * 10.0).round() / 10.0)
+            .unwrap_or(0.0);
+        let fan_speed_pct = dev.fan_speed(0).map(|f| f as f64).unwrap_or(0.0);
+
+        let default_tdp_watts = dev
+            .power_management_limit_default()
+            .ok()
+            .filter(|&mw| mw > 0)
+            .map(|mw| (mw as f64 / 1000.0 * 10.0).round() / 10.0);
+        let (min_power_watts, max_power_watts) = match dev.power_management_limit_constraints() {
+            Ok(bounds) => (
+                (bounds.min_limit > 0)
+                    .then(|| (bounds.min_limit as f64 / 1000.0 * 10.0).round() / 10.0),
+                (bounds.max_limit > 0)
+                    .then(|| (bounds.max_limit as f64 / 1000.0 * 10.0).round() / 10.0),
+            ),
+            Err(_) => (None, None),
+        };
+        let current_power_limit_watts = dev
+            .enforced_power_limit()
+            .or_else(|_| dev.power_management_limit())
+            .ok()
+            .filter(|&mw| mw > 0)
+            .map(|mw| (mw as f64 / 1000.0 * 10.0).round() / 10.0);
+
+        let idx_usize = idx as usize;
+        devices.push(GpuDevice {
+            id: format!("nvidia-{idx_usize}"),
+            index: idx_usize,
+            brand: "NVIDIA".to_string(),
+            model,
+            vram_gb,
+            driver_version: driver_version.clone(),
+            core_load_pct,
+            vram_load_pct,
+            temp_c,
+            power_watts,
+            fan_speed_pct,
+            default_tdp_watts,
+            min_power_watts,
+            max_power_watts,
+            current_power_limit_watts,
+        });
+    }
+
+    Some(devices)
+}
+
+fn detect_nvidia_gpus_smi() -> Vec<GpuDevice> {
     let output = hidden_command("nvidia-smi")
         .args([
             "--query-gpu=index,name,memory.total,driver_version,utilization.gpu,utilization.memory,temperature.gpu,power.draw,fan.speed,power.default_limit,power.min_limit,power.max_limit,power.limit",
@@ -104,9 +207,46 @@ fn detect_nvidia_gpus() -> Vec<GpuDevice> {
     devices
 }
 
+fn detect_nvidia_gpus() -> Vec<GpuDevice> {
+    if let Some(nvml_gpus) = detect_nvidia_gpus_nvml() {
+        return nvml_gpus;
+    }
+    detect_nvidia_gpus_smi()
+}
+
 #[cfg(target_os = "windows")]
 fn detect_amd_windows_gpus(start_index: usize) -> Vec<GpuDevice> {
-    let script = r#"Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'AMD|Radeon' -and $_.Name -notmatch 'Graphics$' } | Select-Object Name,AdapterRAM,DriverVersion | ConvertTo-Json -Compress"#;
+    // Query Win32_VideoController alongside 64-bit HardwareInformation.qwMemorySize from display driver registry
+    // so 8–24 GB AMD GPUs bypass the 32-bit 4 GiB AdapterRAM ceiling. Cached once at startup via OnceLock.
+    let script = r#"
+$regAdapters = Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00*' -ErrorAction SilentlyContinue | ForEach-Object {
+  $qw = $_.'HardwareInformation.qwMemorySize'
+  $bytes = [uint64]0
+  if ($qw -is [byte[]] -and $qw.Length -ge 8) {
+    $bytes = [BitConverter]::ToUInt64($qw, 0)
+  } elseif ($qw -is [int64] -or $qw -is [uint64] -or $qw -is [int32] -or $qw -is [uint32]) {
+    $bytes = [uint64]$qw
+  }
+  [PSCustomObject]@{
+    DriverDesc = $_.DriverDesc
+    MatchingDeviceId = $_.MatchingDeviceId
+    QwMemoryBytes = $bytes
+  }
+}
+Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'AMD|Radeon' -and $_.Name -notmatch 'Graphics$' } | ForEach-Object {
+  $ctrl = $_
+  $match = $regAdapters | Where-Object {
+    ($_.DriverDesc -and $_.DriverDesc -eq $ctrl.Name) -or
+    ($_.MatchingDeviceId -and $ctrl.PNPDeviceID -and $ctrl.PNPDeviceID.ToLower().StartsWith($_.MatchingDeviceId.ToLower()))
+  } | Select-Object -First 1
+  [PSCustomObject]@{
+    Name = $ctrl.Name
+    AdapterRAM = [uint64]($ctrl.AdapterRAM)
+    QwMemoryBytes = if ($match) { [uint64]($match.QwMemoryBytes) } else { [uint64]0 }
+    DriverVersion = $ctrl.DriverVersion
+  }
+} | ConvertTo-Json -Compress
+"#;
     let output = hidden_command("powershell")
         .args(["-NoProfile", "-Command", script])
         .output();
@@ -141,10 +281,9 @@ fn detect_amd_windows_gpus(start_index: usize) -> Vec<GpuDevice> {
             .and_then(|v| v.as_str())
             .unwrap_or("AMD Radeon GPU")
             .to_string();
+        let qw_bytes = item.get("QwMemoryBytes").and_then(|v| v.as_u64()).filter(|&b| b > 0);
         let ram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
-        // Win32_VideoController AdapterRAM caps at 4 GiB (u32 max ~4293918720) on some systems;
-        // treat >= 3 GiB discrete Radeon cards properly.
-        let vram_gb = ((ram_bytes as f64) / 1_073_741_824.0 * 10.0).round() / 10.0;
+        let vram_gb = compute_vram_gb_from_bytes(qw_bytes, ram_bytes);
         if vram_gb < 3.0 {
             continue;
         }
@@ -313,4 +452,19 @@ pub fn detect_gpus() -> Vec<GpuDevice> {
 #[tauri::command]
 pub fn poll_gpu_telemetry() -> Vec<GpuDevice> {
     collect_discrete_gpus()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_vram_gb_from_bytes;
+
+    #[test]
+    fn compute_vram_gb_prefers_64bit_qw_memory_over_4gb_adapter_ram_cap() {
+        // 8 GiB, 12 GiB, 24 GiB AMD cards capped at ~4 GiB in AdapterRAM
+        let capped_u32 = 4_293_918_720u64;
+        assert_eq!(compute_vram_gb_from_bytes(Some(8 * 1_073_741_824), capped_u32), 8.0);
+        assert_eq!(compute_vram_gb_from_bytes(Some(12 * 1_073_741_824), capped_u32), 12.0);
+        assert_eq!(compute_vram_gb_from_bytes(Some(24 * 1_073_741_824), capped_u32), 24.0);
+        assert_eq!(compute_vram_gb_from_bytes(None, capped_u32), 4.0);
+    }
 }

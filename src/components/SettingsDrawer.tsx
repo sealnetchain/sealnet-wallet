@@ -209,7 +209,7 @@ export function SettingsDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="SealNet Desktop Settings"
-      className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex justify-end bg-black/75"
       onClick={onClose}
     >
       <div

@@ -138,7 +138,7 @@ export function deriveWalletFromWif(rawWif: string): DerivedWallet {
 }
 
 export function isValidSealNetAddress(address: string): boolean {
-  if (!address || /\s/.test(address) || !address.startsWith("S")) {
+  if (!address || /\s/.test(address)) {
     return false;
   }
   try {

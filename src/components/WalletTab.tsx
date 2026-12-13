@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import {
   AlertTriangle,
@@ -52,6 +52,7 @@ import {
 import {
   buildAndSignAssetTransaction,
   buildAndSignSlntTransaction,
+  estimateMaxSendableSlnt,
   type SignedTransactionResult,
 } from "../lib/tx-builder";
 
@@ -66,8 +67,10 @@ export interface ActiveWalletSession {
 interface WalletTabProps {
   config: SealNetAppConfig;
   activeWallet: ActiveWalletSession | null;
+  manuallyLocked?: boolean;
   focusSection?: "all" | "send" | "receive" | "activity";
   onWalletUnlocked: (wallet: ActiveWalletSession | null) => void;
+  onLockWallet?: () => void;
   onVaultChanged?: (vault: EncryptedVault | null) => void;
   onExplorerStateChanged?: (state: WalletExplorerState | null) => void;
 }
@@ -91,8 +94,10 @@ const FEE_TIERS: { id: FeeTier; label: string; satPerByte: number }[] = [
 export function WalletTab({
   config,
   activeWallet,
+  manuallyLocked = false,
   focusSection = "all",
   onWalletUnlocked,
+  onLockWallet,
   onVaultChanged,
   onExplorerStateChanged,
 }: WalletTabProps) {
@@ -151,9 +156,30 @@ export function WalletTab({
   const [broadcastBusy, setBroadcastBusy] = useState(false);
   const [broadcastResult, setBroadcastResult] = useState<string | null>(null);
 
-  // Backup box
+  // Backup & security re-authentication modals
   const [revealSecret, setRevealSecret] = useState(false);
+  const [revealedSecretText, setRevealedSecretText] = useState<string | null>(null);
+  const [revealDialogOpen, setRevealDialogOpen] = useState(false);
+  const [revealPasswordInput, setRevealPasswordInput] = useState("");
+  const [revealError, setRevealError] = useState<string | null>(null);
+  const [revealBusy, setRevealBusy] = useState(false);
+  const [resetDialogMode, setResetDialogMode] = useState<"switch" | "remove" | null>(null);
+  const [resetPasswordInput, setResetPasswordInput] = useState("");
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
   const [usbExportMsg, setUsbExportMsg] = useState<string | null>(null);
+  const hasAttemptedAutoUnlockRef = useRef(false);
+
+  // Automatically re-hide revealed recovery secrets on lock or tab switch
+  useEffect(() => {
+    if (!activeWallet || walletTab !== "backup") {
+      setRevealSecret(false);
+      setRevealedSecretText(null);
+      setRevealDialogOpen(false);
+      setRevealPasswordInput("");
+      setRevealError(null);
+    }
+  }, [activeWallet, walletTab]);
 
   useEffect(() => {
     let active = true;
@@ -162,7 +188,13 @@ export function WalletTab({
       if (!active) return;
       setStoredVault(vault);
       onVaultChanged?.(vault);
-      if (vault && !activeWallet) {
+      if (
+        vault &&
+        !activeWallet &&
+        !manuallyLocked &&
+        !hasAttemptedAutoUnlockRef.current
+      ) {
+        hasAttemptedAutoUnlockRef.current = true;
         const keychainSecret = await tryKeychainPassword(vault.address);
         if (keychainSecret && active) {
           try {
@@ -188,7 +220,7 @@ export function WalletTab({
     return () => {
       active = false;
     };
-  }, [activeWallet, onWalletUnlocked, onVaultChanged]);
+  }, [activeWallet, manuallyLocked, onWalletUnlocked, onVaultChanged]);
 
   const refreshExplorer = useCallback(async () => {
     if (!activeWallet) return;
@@ -387,14 +419,106 @@ export function WalletTab({
     }
   }
 
-  async function handleResetVault() {
-    await clearEncryptedVault(storedVault?.address || activeWallet?.address);
-    setStoredVault(null);
-    onVaultChanged?.(null);
-    onWalletUnlocked(null);
-    setExplorerState(null);
-    onExplorerStateChanged?.(null);
-    setView("choose");
+  function openResetDialog(mode: "switch" | "remove") {
+    setResetDialogMode(mode);
+    setResetPasswordInput("");
+    setResetError(null);
+  }
+
+  async function handleConfirmResetVault(e: React.FormEvent) {
+    e.preventDefault();
+    if (!resetDialogMode) return;
+    setResetError(null);
+    const input = resetPasswordInput;
+    const vaultToCheck = storedVault || (await readEncryptedVault());
+
+    setResetBusy(true);
+    try {
+      if (vaultToCheck) {
+        const allowKeywordReset =
+          resetDialogMode === "switch" && input.trim() === "RESET";
+        if (!allowKeywordReset) {
+          if (!input) {
+            setResetError(
+              resetDialogMode === "switch"
+                ? "Enter your wallet password, or type RESET to wipe this vault."
+                : "Enter your current wallet password to confirm removal."
+            );
+            return;
+          }
+          try {
+            await decryptWalletSecret(vaultToCheck, input);
+          } catch {
+            setResetError(
+              resetDialogMode === "switch"
+                ? "Incorrect password. Enter your wallet password or type RESET."
+                : "Incorrect wallet password."
+            );
+            return;
+          }
+        }
+      } else if (input.trim() !== "DELETE" && input.trim() !== "RESET") {
+        setResetError("Type DELETE to confirm removing local wallet data.");
+        return;
+      }
+
+      await clearEncryptedVault(vaultToCheck?.address || activeWallet?.address);
+      hasAttemptedAutoUnlockRef.current = false;
+      setStoredVault(null);
+      setRevealSecret(false);
+      setRevealedSecretText(null);
+      setUnlockPassword("");
+      setAuthError(null);
+      onVaultChanged?.(null);
+      onWalletUnlocked(null);
+      setExplorerState(null);
+      onExplorerStateChanged?.(null);
+      setResetDialogMode(null);
+      setResetPasswordInput("");
+      setView("choose");
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  function handleLockWalletClick() {
+    hasAttemptedAutoUnlockRef.current = true;
+    setRevealSecret(false);
+    setRevealedSecretText(null);
+    setRevealDialogOpen(false);
+    setRevealPasswordInput("");
+    setRevealError(null);
+    if (onLockWallet) {
+      onLockWallet();
+    } else {
+      onWalletUnlocked(null);
+    }
+  }
+
+  async function handleConfirmRevealSecret(e: React.FormEvent) {
+    e.preventDefault();
+    setRevealError(null);
+    if (!revealPasswordInput) {
+      setRevealError("Enter your current wallet password to reveal.");
+      return;
+    }
+    setRevealBusy(true);
+    try {
+      const vaultToDecrypt = storedVault || (await readEncryptedVault());
+      if (!vaultToDecrypt) {
+        setRevealError("Encrypted vault file not found on disk.");
+        return;
+      }
+      const plain = await decryptWalletSecret(vaultToDecrypt, revealPasswordInput);
+      setRevealedSecretText(plain.secret);
+      setRevealSecret(true);
+      setRevealDialogOpen(false);
+      setRevealPasswordInput("");
+    } catch {
+      setRevealError("Incorrect wallet password.");
+    } finally {
+      setRevealBusy(false);
+    }
   }
 
   async function handleExportUsbBackup() {
@@ -454,7 +578,11 @@ export function WalletTab({
     } catch (err) {
       const rawMsg =
         err instanceof Error ? err.message : "Could not prepare transfer.";
-      if (rawMsg.toLowerCase().includes("no spendable")) {
+      if (
+        rawMsg.toLowerCase().includes("no spendable") &&
+        !rawMsg.toLowerCase().includes("immature") &&
+        !rawMsg.toLowerCase().includes("confirmation")
+      ) {
         setTxError(
           `You don't have enough ${
             sendAsset === "SLNT" ? "SLNT" : "SealGold"
@@ -507,7 +635,7 @@ export function WalletTab({
   // 1. LOCKED VAULT SCREEN
   if (!activeWallet && storedVault) {
     return (
-      <div className="mx-auto max-w-xl rounded-3xl border border-[#D4AF37]/30 bg-[#0E261D]/90 p-6 backdrop-blur-xl sm:p-8">
+      <div className="mx-auto max-w-xl rounded-3xl border border-[#D4AF37]/30 bg-[#0E261D]/[0.96] p-6 sm:p-8">
         <div className="flex items-center gap-3">
           <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#194232] text-[#D4AF37]">
             <Lock className="h-5 w-5" />
@@ -547,7 +675,7 @@ export function WalletTab({
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <button
               type="button"
-              onClick={handleResetVault}
+              onClick={() => openResetDialog("switch")}
               className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#94A3B8] hover:text-red-300"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -794,6 +922,16 @@ export function WalletTab({
               <span>Keep me signed in on this Windows/Linux user account</span>
             </label>
 
+            <label className="mt-4 flex cursor-pointer items-center gap-2.5 text-xs text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={rememberKeychain}
+                onChange={(e) => setRememberKeychain(e.target.checked)}
+                className="h-4 w-4 accent-[#10B981]"
+              />
+              <span>Keep me signed in on this Windows/Linux user account</span>
+            </label>
+
             {authError && (
               <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
@@ -926,6 +1064,16 @@ export function WalletTab({
                 />
               </div>
             </div>
+
+            <label className="mt-4 flex cursor-pointer items-center gap-2.5 text-xs text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={rememberKeychain}
+                onChange={(e) => setRememberKeychain(e.target.checked)}
+                className="h-4 w-4 accent-[#10B981]"
+              />
+              <span>Keep me signed in on this Windows/Linux user account</span>
+            </label>
 
             {authError && (
               <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
@@ -1175,9 +1323,25 @@ export function WalletTab({
                     </div>
 
                     <div className="shrink-0 text-right font-mono">
+                      {tx.assetDeltas &&
+                        tx.assetDeltas.map((ad) => (
+                          <div
+                            key={ad.name}
+                            className={`text-sm font-extrabold ${
+                              ad.delta >= 0 ? "text-[#D4AF37]" : "text-[#F59E0B]"
+                            }`}
+                          >
+                            {ad.delta >= 0 ? "+" : ""}
+                            {ad.delta.toFixed(4)} {ad.name}
+                          </div>
+                        ))}
                       {tx.slntDelta !== undefined && (
                         <div
-                          className={`text-sm font-extrabold ${
+                          className={`${
+                            tx.assetDeltas && tx.assetDeltas.length > 0
+                              ? "text-[11px] font-semibold"
+                              : "text-sm font-extrabold"
+                          } ${
                             tx.slntDelta >= 0
                               ? "text-[#10B981]"
                               : "text-[#F59E0B]"
@@ -1237,6 +1401,17 @@ export function WalletTab({
               </div>
             </div>
 
+            {(explorerState?.immatureCoinbaseSlnt ?? 0) > 0 && (
+              <div className="mt-4 flex items-start gap-2 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#F3E5AB]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                <span>
+                  {(explorerState?.immatureCoinbaseSlnt ?? 0).toFixed(4)} SLNT
+                  is in immature block rewards and cannot be spent until
+                  reaching 100 confirmations (SealNet Core v1.0.3 maturity rule).
+                </span>
+              </div>
+            )}
+
             <form onSubmit={handlePrepareSend} className="mt-4 space-y-4">
               <div>
                 <div className="flex items-center justify-between">
@@ -1253,7 +1428,7 @@ export function WalletTab({
                     >
                       {isValidSealNetAddress(recipient)
                         ? "Valid address"
-                        : "Must start with 'S'"}
+                        : "Invalid SealNet address"}
                     </span>
                   )}
                 </div>
@@ -1262,7 +1437,11 @@ export function WalletTab({
                   required
                   spellCheck={false}
                   value={recipient}
-                  onChange={(e) => setRecipient(e.target.value)}
+                  onChange={(e) => {
+                    setRecipient(e.target.value);
+                    setSignedTx(null);
+                    setTxError(null);
+                  }}
                   placeholder="Paste S... wallet address"
                   className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
                 />
@@ -1275,15 +1454,23 @@ export function WalletTab({
                   </label>
                   <button
                     type="button"
-                    onClick={() =>
-                      setAmountInput(
-                        String(
-                          sendAsset === "SLNT"
-                            ? Math.max(0, Number((slntBal - 0.01).toFixed(8)))
-                            : sealgoldBal
-                        )
-                      )
-                    }
+                    onClick={() => {
+                      const feeRate =
+                        FEE_TIERS.find((f) => f.id === feeTier)?.satPerByte ??
+                        config.network.defaultFeeRateSatPerByte;
+                      if (sendAsset === "SLNT") {
+                        const utxos = explorerState?.utxos ?? [];
+                        const maxSend =
+                          utxos.length > 0
+                            ? estimateMaxSendableSlnt(utxos, feeRate)
+                            : Math.max(0, Number((slntBal - 0.001).toFixed(8)));
+                        setAmountInput(String(maxSend));
+                      } else {
+                        setAmountInput(String(sealgoldBal));
+                      }
+                      setSignedTx(null);
+                      setTxError(null);
+                    }}
                     className="cursor-pointer text-[11px] font-semibold text-[#10B981] hover:underline"
                   >
                     Send Max
@@ -1295,7 +1482,11 @@ export function WalletTab({
                   min="0.00000001"
                   required
                   value={amountInput}
-                  onChange={(e) => setAmountInput(e.target.value)}
+                  onChange={(e) => {
+                    setAmountInput(e.target.value);
+                    setSignedTx(null);
+                    setTxError(null);
+                  }}
                   placeholder="0.00"
                   className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
                 />
@@ -1310,7 +1501,11 @@ export function WalletTab({
                     <button
                       key={tier.id}
                       type="button"
-                      onClick={() => setFeeTier(tier.id)}
+                      onClick={() => {
+                        setFeeTier(tier.id);
+                        setSignedTx(null);
+                        setTxError(null);
+                      }}
                       className={`cursor-pointer rounded-xl border px-2.5 py-2 text-center text-[11px] font-semibold transition-colors ${
                         feeTier === tier.id
                           ? "border-[#10B981] bg-[#10B981]/15 text-[#10B981]"
@@ -1518,7 +1713,16 @@ export function WalletTab({
 
                 <button
                   type="button"
-                  onClick={() => setRevealSecret((r) => !r)}
+                  onClick={() => {
+                    if (revealSecret) {
+                      setRevealSecret(false);
+                      setRevealedSecretText(null);
+                    } else {
+                      setRevealPasswordInput("");
+                      setRevealError(null);
+                      setRevealDialogOpen(true);
+                    }
+                  }}
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-1 text-xs font-semibold text-[#10B981] hover:bg-[#10B981]/20"
                 >
                   {revealSecret ? (
@@ -1540,13 +1744,13 @@ export function WalletTab({
               </p>
 
               <div className="mt-4 rounded-2xl border border-white/10 bg-[#081913] p-4 font-mono text-xs text-[#F3E5AB]">
-                {revealSecret ? (
+                {revealSecret && revealedSecretText ? (
                   <span className="break-all leading-relaxed">
-                    {activeWallet.secret}
+                    {revealedSecretText}
                   </span>
                 ) : (
                   <span className="text-[#94A3B8]">
-                    •••• •••• •••• •••• (Hidden for privacy — click Reveal above)
+                    •••• •••• •••• •••• (Hidden for privacy — password required to reveal)
                   </span>
                 )}
               </div>
@@ -1555,7 +1759,7 @@ export function WalletTab({
             <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
               <button
                 type="button"
-                onClick={() => onWalletUnlocked(null)}
+                onClick={handleLockWalletClick}
                 className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-full border border-white/15 bg-[#081913] px-4 text-xs font-bold text-[#F8FAFC] transition-colors hover:border-[#D4AF37]/40"
               >
                 <Lock className="h-3.5 w-3.5 text-[#D4AF37]" />
@@ -1564,7 +1768,7 @@ export function WalletTab({
 
               <button
                 type="button"
-                onClick={handleResetVault}
+                onClick={() => openResetDialog("remove")}
                 className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-red-400/25 bg-red-500/10 px-4 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/20"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -1572,6 +1776,173 @@ export function WalletTab({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Password Re-Auth Modal for Secret Reveal */}
+      {revealDialogOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reveal-secret-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <form
+            onSubmit={handleConfirmRevealSecret}
+            className="w-full max-w-md rounded-2xl border border-[#D4AF37]/35 bg-[#0E261D] p-6 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5">
+              <KeyRound className="h-5 w-5 text-[#D4AF37]" />
+              <h3
+                id="reveal-secret-title"
+                className="text-base font-semibold text-[#F8FAFC]"
+              >
+                Verify Password to Reveal Recovery Secret
+              </h3>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]">
+              Make sure nobody is watching your screen or recording your desktop
+              before revealing your secret recovery phrase.
+            </p>
+            <div className="mt-4">
+              <label
+                htmlFor="reveal-password-input"
+                className="block text-xs font-semibold text-[#CBD5E1]"
+              >
+                Current Wallet Password
+              </label>
+              <input
+                id="reveal-password-input"
+                type="password"
+                autoFocus
+                value={revealPasswordInput}
+                onChange={(e) => setRevealPasswordInput(e.target.value)}
+                placeholder="Enter wallet password..."
+                className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#081913] px-3 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+              />
+            </div>
+            {revealError && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{revealError}</span>
+              </div>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setRevealDialogOpen(false);
+                  setRevealPasswordInput("");
+                  setRevealError(null);
+                }}
+                className="cursor-pointer rounded-full border border-white/15 px-4 py-2 text-xs font-semibold text-[#CBD5E1] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={revealBusy}
+                className="cursor-pointer rounded-full bg-[#D4AF37] px-5 py-2 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B] disabled:opacity-60"
+              >
+                {revealBusy ? "Verifying..." : "Unlock & Reveal"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirmation & Password Modal for Switch / Reset Wallet and Remove From PC */}
+      {resetDialogMode && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-vault-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <form
+            onSubmit={handleConfirmResetVault}
+            className="w-full max-w-md rounded-2xl border border-red-400/40 bg-[#0E261D] p-6 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5 text-red-300">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              <h3
+                id="reset-vault-title"
+                className="text-base font-semibold text-[#F8FAFC]"
+              >
+                {resetDialogMode === "switch"
+                  ? "Switch / Reset Local Wallet?"
+                  : "Remove Wallet From This PC?"}
+              </h3>
+            </div>
+            <p className="mt-2.5 text-xs leading-relaxed text-[#CBD5E1]">
+              This permanently deletes your encrypted wallet vault and clears
+              saved OS keychain credentials from this device.{" "}
+              <strong className="text-red-200">
+                Any unbacked-up funds will be permanently lost.
+              </strong>
+            </p>
+            <div className="mt-4">
+              <label
+                htmlFor="reset-password-input"
+                className="block text-xs font-semibold text-[#CBD5E1]"
+              >
+                {storedVault
+                  ? resetDialogMode === "switch"
+                    ? "Enter wallet password (or type RESET if forgotten)"
+                    : "Enter current wallet password to confirm"
+                  : "Type DELETE to confirm"}
+              </label>
+              <input
+                id="reset-password-input"
+                type={
+                  storedVault && resetDialogMode === "remove"
+                    ? "password"
+                    : "text"
+                }
+                autoFocus
+                value={resetPasswordInput}
+                onChange={(e) => setResetPasswordInput(e.target.value)}
+                placeholder={
+                  storedVault
+                    ? resetDialogMode === "switch"
+                      ? "Password or RESET"
+                      : "Enter current password..."
+                    : "Type DELETE"
+                }
+                className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#081913] px-3 text-sm text-[#F8FAFC] focus:border-red-400 focus:outline-none"
+              />
+            </div>
+            {resetError && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{resetError}</span>
+              </div>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setResetDialogMode(null);
+                  setResetPasswordInput("");
+                  setResetError(null);
+                }}
+                className="cursor-pointer rounded-full border border-white/15 px-4 py-2 text-xs font-semibold text-[#CBD5E1] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={resetBusy}
+                className="cursor-pointer rounded-full bg-red-500 px-5 py-2 text-xs font-extrabold text-white hover:bg-red-600 disabled:opacity-60"
+              >
+                {resetBusy
+                  ? "Removing..."
+                  : resetDialogMode === "switch"
+                    ? "Confirm Reset Wallet"
+                    : "Remove Wallet"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

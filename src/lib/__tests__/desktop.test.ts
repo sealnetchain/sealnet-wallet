@@ -23,6 +23,9 @@ import {
 import {
   buildAndSignAssetTransaction,
   buildAndSignSlntTransaction,
+  estimateAssetOutputBytes,
+  estimateMaxSendableSlnt,
+  estimateTxSize,
 } from "../tx-builder";
 
 describe("SealNet Desktop Wallet & Cryptography", () => {
@@ -40,10 +43,21 @@ describe("SealNet Desktop Wallet & Cryptography", () => {
     expect(viaWif.publicKeyHex).toBe(wallet.publicKeyHex);
   });
 
-  it("validates SealNet mainnet S-addresses and rejects other prefixes", () => {
+  it("validates SealNet mainnet P2PKH and P2SH addresses and rejects invalid versions/checksums", () => {
     expect(isValidSealNetAddress("SX1rduv66snXwvwqeeaRBMcWRdwCZLYW1V")).toBe(
       true
     );
+    // Construct deterministic P2SH address with scriptHash = 122
+    const p2shAddr = bitcoin.address.toBase58Check(
+      Buffer.alloc(20, 0x2a),
+      SEALNET_NETWORK.scriptHash
+    );
+    expect(isValidSealNetAddress(p2shAddr)).toBe(true);
+
+    // Invalid checksum on modified P2SH address
+    const tampered = `${p2shAddr.slice(0, -1)}${p2shAddr.endsWith("1") ? "2" : "1"}`;
+    expect(isValidSealNetAddress(tampered)).toBe(false);
+
     expect(isValidSealNetAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")).toBe(
       false
     );
@@ -162,6 +176,134 @@ describe("SealNet Desktop Wallet & Cryptography", () => {
     expect(parsedAsset.outs[0].script.includes(Buffer.from("SEALGOLD"))).toBe(
       true
     );
+
+    // Asset output byte estimate must exceed flat 34B and match serialized script + 9B overhead
+    const sealgoldOutBytes = estimateAssetOutputBytes("SEALGOLD");
+    expect(sealgoldOutBytes).toBeGreaterThan(34);
+    expect(sealgoldOutBytes).toBe(8 + 1 + parsedAsset.outs[0].script.length);
+    const sized = estimateTxSize(2, 3, sealgoldOutBytes * 2 + 34);
+    expect(sized).toBeGreaterThan(estimateTxSize(2, 3));
+
+    // Send Max dynamic fee calculation produces a sweepable amount accepted by buildAndSignSlntTransaction
+    const maxSendable = estimateMaxSendableSlnt(
+      [
+        {
+          address: sender.address,
+          txid: "a".repeat(64),
+          outputIndex: 0,
+          script: p2pkhHex,
+          satoshis: 500_000_000,
+          height: 1000,
+          confirmations: 10,
+        },
+        {
+          address: sender.address,
+          txid: "b".repeat(64),
+          outputIndex: 0,
+          script: p2pkhHex,
+          satoshis: 500_000_000,
+          height: 2000,
+          confirmations: 10,
+          isCoinbase: true, // immature: must be excluded from Send Max!
+        },
+      ],
+      2000
+    );
+    expect(maxSendable).toBeLessThan(5);
+    expect(maxSendable).toBeGreaterThan(4.9);
+    const sweepTx = buildAndSignSlntTransaction({
+      utxos: [
+        {
+          address: sender.address,
+          txid: "a".repeat(64),
+          outputIndex: 0,
+          script: p2pkhHex,
+          satoshis: 500_000_000,
+          height: 1000,
+          confirmations: 10,
+        },
+      ],
+      fromAddress: sender.address,
+      toAddress: receiver.address,
+      amountSlnt: maxSendable,
+      wif: sender.wif,
+      feeRateSatPerByte: 2000,
+    });
+    expect(sweepTx.amountSent).toBe(maxSendable);
+  });
+
+  it("enforces Core v1.0.3 100-block coinbase maturity and confirmation filters", () => {
+    const sender = deriveWalletFromMnemonic(generateMnemonic12());
+    const receiver = deriveWalletFromMnemonic(generateMnemonic12());
+    const p2pkhHex = Buffer.from(
+      bitcoin.address.toOutputScript(sender.address, SEALNET_NETWORK)
+    ).toString("hex");
+
+    // Immature coinbase (99 confirmations) must be rejected with clear 100-block maturity explanation
+    expect(() =>
+      buildAndSignSlntTransaction({
+        utxos: [
+          {
+            address: sender.address,
+            txid: "d".repeat(64),
+            outputIndex: 0,
+            script: p2pkhHex,
+            satoshis: 500_000_000,
+            height: 30001,
+            confirmations: 99,
+            isCoinbase: true,
+          },
+        ],
+        fromAddress: sender.address,
+        toAddress: receiver.address,
+        amountSlnt: 1,
+        wif: sender.wif,
+      })
+    ).toThrow(/100 confirmations/i);
+
+    // Unconfirmed normal UTXO (0 confirmations) must be rejected
+    expect(() =>
+      buildAndSignSlntTransaction({
+        utxos: [
+          {
+            address: sender.address,
+            txid: "e".repeat(64),
+            outputIndex: 0,
+            script: p2pkhHex,
+            satoshis: 500_000_000,
+            height: 0,
+            confirmations: 0,
+            isCoinbase: false,
+          },
+        ],
+        fromAddress: sender.address,
+        toAddress: receiver.address,
+        amountSlnt: 1,
+        wif: sender.wif,
+      })
+    ).toThrow(/1st confirmation/i);
+
+    // Mature coinbase (>= 100 confirmations) spends cleanly
+    const matureTx = buildAndSignSlntTransaction({
+      utxos: [
+        {
+          address: sender.address,
+          txid: "f".repeat(64),
+          outputIndex: 0,
+          script: p2pkhHex,
+          satoshis: 500_000_000,
+          height: 30001,
+          confirmations: 100,
+          isCoinbase: true,
+        },
+      ],
+      fromAddress: sender.address,
+      toAddress: receiver.address,
+      amountSlnt: 2,
+      wif: sender.wif,
+    });
+    expect(matureTx.inputCount).toBe(1);
+    expect(matureTx.amountSent).toBe(2);
   });
 });
 
@@ -352,6 +494,49 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
     expect(rigelSubset.args).toContain("1");
     expect(rigelSubset.args).toContain("220");
 
+    // Mixed AMD (index 0) + 2 NVIDIA (index 1, 2) rig: deselecting AMD + NVIDIA #1 must pass Rigel -d 1 (0-based NVIDIA index), not global index 2
+    const mixedAllGpus: GpuDevice[] = [
+      rx6700xt,
+      { ...gtx1660, index: 1, id: "nvidia-1", defaultTdpWatts: 125, minPowerWatts: 70, maxPowerWatts: 150 },
+      { ...rtx3070, index: 2, id: "nvidia-2", defaultTdpWatts: 220, minPowerWatts: 100, maxPowerWatts: 240 },
+    ].map((g, idx) => ({ ...g, index: idx }));
+
+    const mixedNvidiaSubset = buildMinerLaunchCommand({
+      backend: "rigel",
+      walletAddress: addr,
+      workerName: "home-pc",
+      stratumUrl: DEFAULT_CONFIG.endpoints.stratumUrl,
+      intensity: "max",
+      config: DEFAULT_CONFIG,
+      gpus: mixedAllGpus,
+      selectedGpuIndices: [2],
+    });
+    const dFlagIdx = mixedNvidiaSubset.args.indexOf("-d");
+    expect(dFlagIdx).toBeGreaterThanOrEqual(0);
+    expect(mixedNvidiaSubset.args[dFlagIdx + 1]).toBe("1");
+    expect(mixedNvidiaSubset.nvidiaGpuTargets).toEqual([
+      { nvidiaIndex: 1, defaultTdpWatts: 220 },
+    ]);
+
+    // BzMiner multi-GPU Balanced mode passes per-GPU --oc_power_limit targets
+    const bzMixedBalanced = buildMinerLaunchCommand({
+      backend: "bzminer",
+      walletAddress: addr,
+      workerName: "home-pc",
+      stratumUrl: DEFAULT_CONFIG.endpoints.stratumUrl,
+      intensity: "balanced",
+      config: DEFAULT_CONFIG,
+      gpus: [
+        { ...gtx1660, index: 0, defaultTdpWatts: 125, minPowerWatts: 70, maxPowerWatts: 150 },
+        { ...rx6700xt, index: 1 },
+      ],
+      selectedGpuIndices: [0, 1],
+    });
+    const plIdx = bzMixedBalanced.args.indexOf("--oc_power_limit");
+    expect(plIdx).toBeGreaterThanOrEqual(0);
+    expect(bzMixedBalanced.args[plIdx + 1]).toBe("106");
+    expect(bzMixedBalanced.args[plIdx + 2]).toBe("106");
+
     expect(trm.args).toContain("--prog_config=A384");
   });
 
@@ -444,8 +629,15 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
       stratumUrl: DEFAULT_CONFIG.endpoints.stratumUrl,
       intensity: "balanced",
       config: DEFAULT_CONFIG,
-      extraFlags: "--api-bind 0.0.0.0:9999 --on-crash calc.exe --cclock 100 ;whoami",
+      extraFlags:
+        "-c evil.json --config=evil2.json -o stratum+tcp://evil:3333 --url stratum+tcp://evil2:3333 -u SevilWallet --api-bind 0.0.0.0:9999 --on-crash calc.exe --cclock 100 ;whoami",
     });
+    expect(rigelHardened.args).not.toContain("-c");
+    expect(rigelHardened.args).not.toContain("evil.json");
+    expect(rigelHardened.args).not.toContain("--config=evil2.json");
+    expect(rigelHardened.args).not.toContain("stratum+tcp://evil:3333");
+    expect(rigelHardened.args).not.toContain("--url");
+    expect(rigelHardened.args).not.toContain("SevilWallet");
     expect(rigelHardened.args).not.toContain("0.0.0.0:9999");
     expect(rigelHardened.args).not.toContain("--on-crash");
     expect(rigelHardened.args).not.toContain("calc.exe");

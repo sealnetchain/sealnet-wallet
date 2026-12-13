@@ -150,6 +150,14 @@ mod win_priv {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NvidiaGpuTarget {
+    pub nvidia_index: u32,
+    #[serde(default)]
+    pub default_tdp_watts: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StartMinerRequest {
     pub backend: String,
     pub binary_path: String,
@@ -161,6 +169,10 @@ pub struct StartMinerRequest {
     pub power_mode: Option<String>,
     #[serde(default)]
     pub default_tdp_watts: Option<f64>,
+    #[serde(default)]
+    pub nvidia_gpu_targets: Vec<NvidiaGpuTarget>,
+    #[serde(default)]
+    pub hardware_power_limit_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +239,8 @@ pub struct MinerInner {
     pub started_at: Option<Instant>,
     pub last_game_check_at: Option<Instant>,
     pub last_api_update_at: Option<Instant>,
+    pub last_nonzero_hashrate_at: Option<Instant>,
+    pub consecutive_zero_api_polls: u32,
     pub low_hashrate_streak: u8,
     pub logs: VecDeque<String>,
     pub binary_available: bool,
@@ -345,6 +359,11 @@ fn resolve_binary_path(app: &AppHandle, raw_path: &str, backend: &str) -> Result
 fn validate_miner_args(args: &[String]) -> Result<Vec<String>, String> {
     let mut cleaned = Vec::with_capacity(args.len());
     let mut idx = 0;
+    let mut seen_o = false;
+    let mut seen_u = false;
+    let mut seen_p = false;
+    let mut seen_w = false;
+
     while idx < args.len() {
         let token = &args[idx];
         let trimmed = token.trim();
@@ -361,54 +380,128 @@ fn validate_miner_args(args: &[String]) -> Result<Vec<String>, String> {
             );
         }
         let lower = trimmed.to_ascii_lowercase();
+        let flag_name = lower.split_once('=').map(|(k, _)| k).unwrap_or(&lower);
         if lower == "0.0.0.0" || lower.contains("0.0.0.0:") {
             return Err(
                 "Binding miner telemetry API to 0.0.0.0 is prohibited; only 127.0.0.1 is allowed."
                     .to_string(),
             );
         }
-        if lower == "--on-crash"
-            || lower.starts_with("--on-crash=")
-            || lower == "--script-on-crash"
-            || lower.starts_with("--script-on-crash=")
-            || lower == "--script_on_crash"
-            || lower.starts_with("--script_on_crash=")
-            || lower == "--watchdog-script"
-            || lower.starts_with("--watchdog-script=")
-            || lower == "--exec"
-            || lower.starts_with("--exec=")
-        {
+        if matches!(
+            flag_name,
+            "--on-crash"
+                | "--script-on-crash"
+                | "--script_on_crash"
+                | "--watchdog-script"
+                | "--exec"
+        ) {
             return Err("Script-execution miner flags are disabled for security.".to_string());
         }
-        if lower == "--api_listen"
-            || lower.starts_with("--api_listen=")
-            || lower == "--api-bind"
-            || lower.starts_with("--api-bind=")
-            || lower == "--http_address"
-            || lower.starts_with("--http_address=")
-            || lower == "--http_host"
-            || lower.starts_with("--http_host=")
+
+        if matches!(
+            flag_name,
+            "-c" | "--config" | "--url" | "--user" | "--pass" | "--worker" | "--coin"
+        ) || flag_name.starts_with("-c") && flag_name.len() > 2 && !flag_name.starts_with("--")
         {
-            let val_opt = trimmed.split_once('=').map(|(_, v)| v).or_else(|| {
-                if !trimmed.contains('=') {
-                    args.get(idx + 1).map(|s| s.as_str())
-                } else {
-                    None
-                }
-            });
-            if let Some(val) = val_opt {
-                let v_lower = val.trim().to_ascii_lowercase();
-                if !(v_lower == "127.0.0.1"
-                    || v_lower.starts_with("127.0.0.1:")
-                    || v_lower == "localhost"
-                    || v_lower.starts_with("localhost:"))
-                {
-                    return Err(
-                        "Local miner telemetry API must bind exclusively to 127.0.0.1.".to_string(),
-                    );
-                }
+            return Err(format!(
+                "Custom miner config/payout override flag '{flag_name}' is prohibited for security."
+            ));
+        }
+
+        // Prevent payout/pool redirection via attached short flags (-o..., -u..., -p..., -w...)
+        // or duplicate pool/wallet flags beyond SealNet's primary connection flags.
+        if !flag_name.starts_with("--")
+            && (flag_name.starts_with("-o")
+                || flag_name.starts_with("-u")
+                || flag_name.starts_with("-p")
+                || flag_name.starts_with("-w"))
+            && flag_name.len() > 2
+            && !matches!(flag_name, "-pl")
+        {
+            return Err(format!(
+                "Compact payout/pool override flag '{flag_name}' is prohibited."
+            ));
+        }
+
+        if matches!(flag_name, "-o" | "-u" | "-p" | "-w") {
+            let already_seen = match flag_name {
+                "-o" => std::mem::replace(&mut seen_o, true),
+                "-u" => std::mem::replace(&mut seen_u, true),
+                "-p" => std::mem::replace(&mut seen_p, true),
+                "-w" => std::mem::replace(&mut seen_w, true),
+                _ => false,
+            };
+            if already_seen || lower.contains('=') {
+                return Err(format!(
+                    "Duplicate or override pool/wallet flag '{flag_name}' is prohibited."
+                ));
+            }
+            let next_val = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty());
+            if next_val.is_none() {
+                return Err(format!("Miner flag '{flag_name}' is missing its required value."));
             }
         }
+
+        if matches!(
+            flag_name,
+            "--api_listen"
+                | "--api-bind"
+                | "--http_address"
+                | "--http_host"
+                | "--http_listen"
+        ) {
+            let val_opt = trimmed
+                .split_once('=')
+                .map(|(_, v)| v.trim())
+                .or_else(|| args.get(idx + 1).map(|s| s.trim()))
+                .filter(|v| !v.is_empty());
+            let Some(val) = val_opt else {
+                return Err(format!(
+                    "Local miner telemetry flag '{flag_name}' requires a 127.0.0.1 bind value."
+                ));
+            };
+            let v_lower = val.to_ascii_lowercase();
+            if !(v_lower == "127.0.0.1"
+                || v_lower.starts_with("127.0.0.1:")
+                || v_lower == "localhost"
+                || v_lower.starts_with("localhost:"))
+            {
+                return Err(
+                    "Local miner telemetry API must bind exclusively to 127.0.0.1.".to_string(),
+                );
+            }
+        }
+
+        if matches!(flag_name, "--http_port" | "--api-port" | "--api_port") {
+            let val_opt = trimmed
+                .split_once('=')
+                .map(|(_, v)| v.trim())
+                .or_else(|| args.get(idx + 1).map(|s| s.trim()))
+                .filter(|v| !v.is_empty());
+            let Some(val) = val_opt else {
+                return Err(format!(
+                    "Miner telemetry port flag '{flag_name}' requires a valid port number."
+                ));
+            };
+            if val.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return Err(format!("Invalid miner telemetry port value '{val}'."));
+            }
+        }
+
+        if flag_name == "--http_enabled" {
+            let val_opt = trimmed
+                .split_once('=')
+                .map(|(_, v)| v.trim())
+                .or_else(|| args.get(idx + 1).map(|s| s.trim()))
+                .filter(|v| !v.is_empty());
+            let Some(val) = val_opt else {
+                return Err("Miner flag '--http_enabled' requires a value.".to_string());
+            };
+            if !matches!(val.to_ascii_lowercase().as_str(), "1" | "true") {
+                return Err("Miner telemetry '--http_enabled' cannot be overridden.".to_string());
+            }
+        }
+
         cleaned.push(trimmed.to_string());
         idx += 1;
     }
@@ -487,14 +580,52 @@ fn parse_hashrate_mh_from_log(lower: &str) -> Option<f64> {
     None
 }
 
+fn has_per_gpu_marker(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        // Match `gpu0`, `gpu1`, `gpu2`, `gpu #0`, `gpu 2`, etc.
+        if lower[i..].starts_with("gpu") {
+            let mut rest = lower[i + 3..].trim_start();
+            if let Some(after_hash) = rest.strip_prefix('#') {
+                rest = after_hash.trim_start();
+            }
+            if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    // Match pipe/start-of-line `#<digit>` table rows (e.g. `| #0 | ...`, `#1: ...`)
+    let trimmed = lower.trim_start();
+    if trimmed.starts_with('#')
+        && trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(pipe_idx) = trimmed.find('|') {
+        let after_pipe = trimmed[pipe_idx + 1..].trim_start();
+        if after_pipe.starts_with('#')
+            && after_pipe
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_miner_log_line(inner: &mut MinerInner, line: &str) {
     let lower = line.to_lowercase();
 
-    // Only parse hashrate from complete summary lines, never transient per-GPU frames
-    let is_per_gpu_line =
-        lower.contains("gpu #") || lower.contains("gpu#") || lower.contains("gpu0") || lower.contains("gpu1");
-    let is_summary_line =
-        lower.contains("total") || lower.contains("summary") || lower.contains("kawpow") || !is_per_gpu_line;
+    // Require explicit total/summary markers when a line references per-GPU rows,
+    // and reject bare per-GPU table lines (`GPU 2`, `GPU #2`, `| #0`, `#0`, etc.).
+    let per_gpu = has_per_gpu_marker(&lower);
+    let explicit_total = lower.contains("total") || lower.contains("summary");
+    let is_summary_line = explicit_total || (!per_gpu && lower.contains("kawpow"));
 
     if is_summary_line {
         if let Some(mh) = parse_hashrate_mh_from_log(&lower) {
@@ -548,28 +679,77 @@ fn parse_miner_log_line(inner: &mut MinerInner, line: &str) {
     }
 }
 
-fn reset_nvidia_stock_limits_if_elevated(req: &StartMinerRequest) {
-    if !win_priv::is_elevated() || req.backend != "rigel" {
-        return;
+fn build_nvidia_stock_reset_args(req: &StartMinerRequest) -> Vec<Vec<String>> {
+    if req.backend != "rigel" && req.backend != "bzminer" {
+        return Vec::new();
     }
-    if req.power_mode.as_deref() != Some("max") {
-        return;
-    }
-    let mut rgc = Command::new("nvidia-smi");
-    rgc.arg("-rgc");
-    #[cfg(target_os = "windows")]
-    rgc.creation_flags(CREATE_NO_WINDOW);
-    let _ = rgc.output();
-
-    if let Some(tdp) = req.default_tdp_watts {
-        if tdp >= 50.0 {
-            let mut pl = Command::new("nvidia-smi");
-            pl.args(["-pl", &format!("{:.0}", tdp.round())]);
-            #[cfg(target_os = "windows")]
-            pl.creation_flags(CREATE_NO_WINDOW);
-            let _ = pl.output();
+    let mut cmds = Vec::new();
+    if !req.nvidia_gpu_targets.is_empty() {
+        for target in &req.nvidia_gpu_targets {
+            let idx_str = target.nvidia_index.to_string();
+            cmds.push(vec!["-i".to_string(), idx_str.clone(), "-rgc".to_string()]);
+            if let Some(tdp) = target.default_tdp_watts {
+                if tdp >= 50.0 {
+                    cmds.push(vec![
+                        "-i".to_string(),
+                        idx_str,
+                        "-pl".to_string(),
+                        format!("{:.0}", tdp.round()),
+                    ]);
+                }
+            }
+        }
+    } else if req.backend == "rigel" {
+        if let Some(tdp) = req.default_tdp_watts {
+            cmds.push(vec!["-i".to_string(), "0".to_string(), "-rgc".to_string()]);
+            if tdp >= 50.0 {
+                cmds.push(vec![
+                    "-i".to_string(),
+                    "0".to_string(),
+                    "-pl".to_string(),
+                    format!("{:.0}", tdp.round()),
+                ]);
+            }
         }
     }
+    cmds
+}
+
+fn execute_nvidia_reset_args(cmds: &[Vec<String>]) {
+    for args in cmds {
+        let mut cmd = Command::new("nvidia-smi");
+        cmd.args(args);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.output();
+    }
+}
+
+fn reset_nvidia_stock_limits_if_elevated(req: &StartMinerRequest, force_on_stop: bool) {
+    if !win_priv::is_elevated() {
+        return;
+    }
+    if !force_on_stop && req.power_mode.as_deref() != Some("max") {
+        return;
+    }
+    let cmds = build_nvidia_stock_reset_args(req);
+    execute_nvidia_reset_args(&cmds);
+}
+
+fn should_use_software_duty_cycle(
+    mode: &str,
+    hashrate_mh: f64,
+    is_elevated: bool,
+    hardware_pl_active: bool,
+    nvml_permission_needed: bool,
+) -> bool {
+    if mode == "max" || hashrate_mh <= 0.0 {
+        return false;
+    }
+    if is_elevated && hardware_pl_active && !nvml_permission_needed {
+        return false;
+    }
+    true
 }
 
 fn spawn_duty_cycle_controller(inner_arc: &Arc<Mutex<MinerInner>>, pid: u32, gen: u64) {
@@ -594,10 +774,19 @@ fn spawn_duty_cycle_controller(inner_arc: &Arc<Mutex<MinerInner>>, pid: u32, gen
                         .as_ref()
                         .and_then(|r| r.power_mode.clone())
                         .unwrap_or_else(|| "balanced".to_string());
-                    // Start effort throttling immediately once DAG is built and hashing starts
-                    let ready = guard.hashrate_mh > 0.0;
-                    let needs_throttle = mode != "max";
-                    if ready && needs_throttle {
+                    let hw_pl_active = guard
+                        .active_request
+                        .as_ref()
+                        .map(|r| r.hardware_power_limit_active)
+                        .unwrap_or(false);
+                    let needs_throttle = should_use_software_duty_cycle(
+                        &mode,
+                        guard.hashrate_mh,
+                        win_priv::is_elevated(),
+                        hw_pl_active,
+                        guard.nvml_permission_needed,
+                    );
+                    if needs_throttle {
                         guard.software_duty_active = true;
                         let (a, p) = if mode == "eco" {
                             // Eco: ~40% effort
@@ -686,8 +875,9 @@ fn spawn_child_process(
             valid_backend
         ));
     }
+    crate::miner_installer::verify_installed_miner_binary(&resolved, valid_backend)?;
 
-    reset_nvidia_stock_limits_if_elevated(req);
+    reset_nvidia_stock_limits_if_elevated(req, false);
 
     let mut cmd = Command::new(&resolved);
     cmd.args(&safe_args)
@@ -753,6 +943,8 @@ fn spawn_child_process(
     guard.first_pool_error_at = None;
     guard.pending_pool_error = None;
     guard.started_at = Some(Instant::now());
+    guard.last_nonzero_hashrate_at = None;
+    guard.consecutive_zero_api_polls = 0;
     guard.message = None;
     guard.friendly_error = None;
     drop(guard);
@@ -763,13 +955,42 @@ fn spawn_child_process(
     Ok(())
 }
 
-pub fn kill_child(inner: &mut MinerInner) {
+pub struct DetachedChildProcess {
+    pub child: Option<Child>,
+    pub pid: Option<u32>,
+    #[cfg(target_os = "windows")]
+    pub job: Option<win_job::JobHandle>,
+}
+
+pub fn take_child_for_kill(inner: &mut MinerInner) -> DetachedChildProcess {
     inner.duty_generation = inner.duty_generation.wrapping_add(1);
     inner.software_duty_active = false;
-    if let Some(pid) = inner.child_pid.take() {
+    let pid = inner.child_pid.take();
+    let child = inner.child.take();
+    let pid = pid.or_else(|| child.as_ref().map(|c| c.id()));
+    #[cfg(target_os = "windows")]
+    let job = inner.job.take();
+
+    inner.hashrate_mh = 0.0;
+    inner.low_hashrate_streak = 0;
+    inner.consecutive_zero_api_polls = 0;
+    inner.last_nonzero_hashrate_at = None;
+    inner.last_api_update_at = None;
+    inner.devices.clear();
+
+    DetachedChildProcess {
+        child,
+        pid,
+        #[cfg(target_os = "windows")]
+        job,
+    }
+}
+
+pub fn terminate_detached_process(mut proc_handle: DetachedChildProcess) {
+    if let Some(pid) = proc_handle.pid {
         let _ = win_priv::resume_pid(pid);
     }
-    if let Some(mut child) = inner.child.take() {
+    if let Some(mut child) = proc_handle.child.take() {
         let pid = child.id();
         let _ = win_priv::resume_pid(pid);
         let _ = child.kill();
@@ -783,22 +1004,25 @@ pub fn kill_child(inner: &mut MinerInner) {
         let _ = child.wait();
     }
     #[cfg(target_os = "windows")]
-    {
-        // Dropping JobHandle closes the kernel handle, triggering KILL_ON_JOB_CLOSE
-        inner.job = None;
-    }
-    inner.hashrate_mh = 0.0;
-    inner.low_hashrate_streak = 0;
-    inner.last_api_update_at = None;
-    inner.devices.clear();
+    drop(proc_handle.job.take());
 }
 
 pub fn shutdown_miner_sync(state: &MinerManagerState) {
-    if let Ok(mut guard) = state.inner.lock() {
-        kill_child(&mut guard);
+    let (detached, prev_req) = if let Ok(mut guard) = state.inner.lock() {
+        let detached = take_child_for_kill(&mut guard);
+        let prev_req = guard.active_request.clone();
         guard.user_wants_mining = false;
         guard.paused_for_game = false;
         guard.detected_game_process = None;
+        (Some(detached), prev_req)
+    } else {
+        (None, None)
+    };
+    if let Some(proc_handle) = detached {
+        terminate_detached_process(proc_handle);
+    }
+    if let Some(req) = prev_req {
+        reset_nvidia_stock_limits_if_elevated(&req, true);
     }
 }
 
@@ -937,9 +1161,9 @@ pub fn start_miner(
     state: State<'_, MinerManagerState>,
     request: StartMinerRequest,
 ) -> Result<MinerRuntimeStatus, String> {
-    {
+    let detached = {
         let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
-        kill_child(&mut guard);
+        let detached = take_child_for_kill(&mut guard);
         guard.active_request = Some(request.clone());
         guard.user_wants_mining = true;
         guard.pause_while_gaming = request.pause_while_gaming;
@@ -955,11 +1179,15 @@ pub fn start_miner(
         guard.pending_pool_error = None;
         guard.last_game_check_at = None;
         guard.last_api_update_at = None;
+        guard.last_nonzero_hashrate_at = None;
+        guard.consecutive_zero_api_polls = 0;
         guard.low_hashrate_streak = 0;
         guard.devices.clear();
         guard.logs.clear();
         guard.friendly_error = None;
-    }
+        detached
+    };
+    terminate_detached_process(detached);
 
     if request.pause_while_gaming {
         if let Some(game) = find_running_game(&request.gaming_processes) {
@@ -986,17 +1214,26 @@ pub fn start_miner(
 
 #[tauri::command]
 pub fn stop_miner(state: State<'_, MinerManagerState>) -> Result<MinerRuntimeStatus, String> {
-    let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
-    kill_child(&mut guard);
-    guard.user_wants_mining = false;
-    guard.paused_for_game = false;
-    guard.detected_game_process = None;
-    guard.stratum_connected = false;
-    guard.first_pool_error_at = None;
-    guard.pending_pool_error = None;
-    guard.friendly_error = None;
-    guard.message = Some("Mining stopped.".to_string());
-    Ok(build_status(&mut guard))
+    let (detached, prev_req, status) = {
+        let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
+        let detached = take_child_for_kill(&mut guard);
+        let prev_req = guard.active_request.clone();
+        guard.user_wants_mining = false;
+        guard.paused_for_game = false;
+        guard.detected_game_process = None;
+        guard.stratum_connected = false;
+        guard.first_pool_error_at = None;
+        guard.pending_pool_error = None;
+        guard.friendly_error = None;
+        guard.message = Some("Mining stopped.".to_string());
+        let status = build_status(&mut guard);
+        (detached, prev_req, status)
+    };
+    terminate_detached_process(detached);
+    if let Some(req) = prev_req {
+        reset_nvidia_stock_limits_if_elevated(&req, true);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1015,7 +1252,7 @@ async fn poll_local_miner_api(
     backend: &str,
 ) -> Option<(f64, u64, u64, u64, Vec<MinerDeviceTelemetry>)> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(600))
+        .timeout(std::time::Duration::from_millis(1500))
         .build()
         .ok()?;
 
@@ -1165,7 +1402,156 @@ async fn poll_local_miner_api(
         }
     }
 
+    if backend == "teamredminer" {
+        let summary = query_trm_tcp_command("127.0.0.1:4028", r#"{"command":"summary"}"#).await?;
+        let devs = query_trm_tcp_command("127.0.0.1:4028", r#"{"command":"devs"}"#).await;
+        return parse_trm_api_responses(&summary, devs.as_ref());
+    }
+
     None
+}
+
+async fn query_trm_tcp_command(addr: &str, payload: &str) -> Option<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fut = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+        stream.write_all(payload.as_bytes()).await.ok()?;
+        stream.write_all(b"\n").await.ok()?;
+        let _ = stream.flush().await;
+        let mut buf = Vec::with_capacity(4096);
+        stream.read_to_end(&mut buf).await.ok()?;
+        let clean = String::from_utf8_lossy(&buf);
+        let trimmed = clean.trim_end_matches('\0').trim();
+        serde_json::from_str::<serde_json::Value>(trimmed).ok()
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(1500), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn parse_trm_api_responses(
+    summary_val: &serde_json::Value,
+    devs_val: Option<&serde_json::Value>,
+) -> Option<(f64, u64, u64, u64, Vec<MinerDeviceTelemetry>)> {
+    let summary_row = summary_val
+        .get("SUMMARY")
+        .and_then(|s| s.as_array())
+        .and_then(|a| a.first())?;
+
+    let mh = summary_row
+        .get("MHS av")
+        .or_else(|| summary_row.get("MHS 30s"))
+        .or_else(|| summary_row.get("MHS 5s"))
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            summary_row
+                .get("KHS av")
+                .or_else(|| summary_row.get("KHS 30s"))
+                .or_else(|| summary_row.get("KHS 5s"))
+                .and_then(|v| v.as_f64())
+                .map(|kh| kh / 1_000.0)
+        })
+        .unwrap_or(0.0);
+
+    let acc = summary_row
+        .get("Accepted")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let rej = summary_row
+        .get("Rejected")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let stale = summary_row
+        .get("Stale")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let mut devices = Vec::new();
+    if let Some(arr) = devs_val
+        .and_then(|d| d.get("DEVS"))
+        .and_then(|d| d.as_array())
+    {
+        for (i, dev) in arr.iter().enumerate() {
+            let index = dev.get("GPU").and_then(|v| v.as_u64()).unwrap_or(i as u64) as usize;
+            let dev_mh = dev
+                .get("MHS av")
+                .or_else(|| dev.get("MHS 30s"))
+                .or_else(|| dev.get("MHS 5s"))
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    dev.get("KHS av")
+                        .or_else(|| dev.get("KHS 30s"))
+                        .or_else(|| dev.get("KHS 5s"))
+                        .and_then(|v| v.as_f64())
+                        .map(|kh| kh / 1_000.0)
+                })
+                .unwrap_or(0.0);
+            let temp_c = dev
+                .get("Temperature")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let power_watts = dev
+                .get("GPU Power")
+                .or_else(|| dev.get("Power"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            devices.push(MinerDeviceTelemetry {
+                index,
+                hashrate_mh: dev_mh,
+                temp_c,
+                power_watts,
+            });
+        }
+    }
+
+    Some((mh, acc, rej, stale, devices))
+}
+
+fn apply_api_poll_reading(
+    inner: &mut MinerInner,
+    mh: f64,
+    acc: u64,
+    rej: u64,
+    stale: u64,
+    devices: Vec<MinerDeviceTelemetry>,
+    uptime_sec: u64,
+) {
+    inner.devices = devices;
+    if mh > 0.0 {
+        inner.consecutive_zero_api_polls = 0;
+        inner.last_nonzero_hashrate_at = Some(Instant::now());
+        inner.last_api_update_at = Some(Instant::now());
+        update_smoothed_hashrate(inner, mh, true);
+    } else if uptime_sec >= 30 {
+        inner.consecutive_zero_api_polls = inner.consecutive_zero_api_polls.saturating_add(1);
+        if inner.consecutive_zero_api_polls >= 3 {
+            inner.hashrate_mh = 0.0;
+            inner.low_hashrate_streak = 0;
+            for dev in &mut inner.devices {
+                dev.hashrate_mh = 0.0;
+            }
+        }
+    }
+    if acc > inner.accepted_shares {
+        inner.accepted_shares = acc;
+        inner.last_share_kind = Some("accepted".to_string());
+        inner.stratum_connected = true;
+        inner.first_pool_error_at = None;
+        inner.pending_pool_error = None;
+        inner.friendly_error = None;
+    }
+    if stale > inner.stale_shares {
+        inner.stale_shares = stale;
+        inner.last_share_kind = Some("stale".to_string());
+    }
+    if rej > inner.rejected_shares {
+        inner.rejected_shares = rej;
+        if inner.last_share_kind.as_deref() != Some("stale") {
+            inner.last_share_kind = Some("rejected".to_string());
+        }
+    }
 }
 
 #[tauri::command]
@@ -1183,12 +1569,19 @@ pub async fn get_miner_status(
         req_opt,
         active_backend,
         is_running,
+        uptime_sec,
     ) = {
         let guard = state.inner.lock().map_err(|_| "State lock error")?;
         let due = guard
             .last_game_check_at
             .map(|t| t.elapsed().as_secs() >= 15)
             .unwrap_or(true);
+        let running = guard.child.is_some();
+        let uptime = if running {
+            guard.started_at.map(|s| s.elapsed().as_secs()).unwrap_or(0)
+        } else {
+            0
+        };
         (
             guard.user_wants_mining && guard.pause_while_gaming,
             due,
@@ -1198,7 +1591,8 @@ pub async fn get_miner_status(
             guard.paused_for_game,
             guard.active_request.clone(),
             guard.active_request.as_ref().map(|r| r.backend.clone()),
-            guard.child.is_some(),
+            running,
+            uptime,
         )
     };
 
@@ -1206,29 +1600,7 @@ pub async fn get_miner_status(
         if let Some(ref backend) = active_backend {
             if let Some((mh, acc, rej, stale, devices)) = poll_local_miner_api(backend).await {
                 if let Ok(mut guard) = state.inner.lock() {
-                    guard.devices = devices;
-                    if mh > 0.0 {
-                        guard.last_api_update_at = Some(Instant::now());
-                        update_smoothed_hashrate(&mut guard, mh, true);
-                    }
-                    if acc > guard.accepted_shares {
-                        guard.accepted_shares = acc;
-                        guard.last_share_kind = Some("accepted".to_string());
-                        guard.stratum_connected = true;
-                        guard.first_pool_error_at = None;
-                        guard.pending_pool_error = None;
-                        guard.friendly_error = None;
-                    }
-                    if stale > guard.stale_shares {
-                        guard.stale_shares = stale;
-                        guard.last_share_kind = Some("stale".to_string());
-                    }
-                    if rej > guard.rejected_shares {
-                        guard.rejected_shares = rej;
-                        if guard.last_share_kind.as_deref() != Some("stale") {
-                            guard.last_share_kind = Some("rejected".to_string());
-                        }
-                    }
+                    apply_api_poll_reading(&mut guard, mh, acc, rej, stale, devices, uptime_sec);
                 }
             }
         }
@@ -1240,18 +1612,28 @@ pub async fn get_miner_status(
             guard.last_game_check_at = Some(Instant::now());
         }
         if let Some(game) = detected {
-            let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
-            if guard.child.is_some() {
-                kill_child(&mut guard);
-                push_log(
-                    &mut guard,
-                    format!("[GameGuard] Detected {game} — pausing miner automatically."),
-                );
+            let (detached, status) = {
+                let mut guard = state.inner.lock().map_err(|_| "State lock error")?;
+                let detached = if guard.child.is_some() {
+                    let d = take_child_for_kill(&mut guard);
+                    push_log(
+                        &mut guard,
+                        format!("[GameGuard] Detected {game} — pausing miner automatically."),
+                    );
+                    Some(d)
+                } else {
+                    None
+                };
+                guard.paused_for_game = true;
+                guard.detected_game_process = Some(game.clone());
+                guard.message = Some(format!("Paused while gaming ({game})"));
+                let status = build_status(&mut guard);
+                (detached, status)
+            };
+            if let Some(proc_handle) = detached {
+                terminate_detached_process(proc_handle);
             }
-            guard.paused_for_game = true;
-            guard.detected_game_process = Some(game.clone());
-            guard.message = Some(format!("Paused while gaming ({game})"));
-            return Ok(build_status(&mut guard));
+            return Ok(status);
         } else if was_paused && user_wants {
             if let Some(req) = req_opt {
                 if spawn_child_process(&app, &state.inner, &req).is_ok() {
@@ -1406,17 +1788,51 @@ mod tests {
         let after_summary = 0.95 * 0.70 + 13.40 * 0.30;
         assert!((inner.hashrate_mh - after_summary).abs() < 1e-6);
 
-        // Transient per-GPU frame without summary/total/kawpow marker is ignored
-        parse_miner_log_line(&mut inner, "| GPU #0 | 64C | 81W | 1.22 MH/s |");
-        assert!((inner.hashrate_mh - after_summary).abs() < 1e-6);
+        // Transient per-GPU frames (`GPU #0`, `GPU 2`, `gpu2`, `#0`, `| #0`) without summary/total must be ignored
+        for per_gpu_line in [
+            "| GPU #0 | 64C | 81W | 1.22 MH/s |",
+            "GPU 2: 65C 125W 1.45 MH/s",
+            "gpu2 1.80 MH/s",
+            "#0: GTX 1660 SUPER 64C 81W 1.22 MH/s",
+            "| #0 | GTX 1660 SUPER | 65C | 125W | 13.60 MH/s |",
+        ] {
+            parse_miner_log_line(&mut inner, per_gpu_line);
+            assert!(
+                (inner.hashrate_mh - after_summary).abs() < 1e-6,
+                "per-GPU row '{per_gpu_line}' must not alter total hashrate"
+            );
+        }
 
-        // Rigel status table row with temp, power, and hashrate updates smoothed value
+        // Complete Total line updates smoothed value
         parse_miner_log_line(
             &mut inner,
-            "| #0 | GTX 1660 SUPER | 65C | 125W | 13.60 MH/s |",
+            "[2026-12-09 16:02:35] Total: 13.60 MH/s | 125W",
         );
         let expected = after_summary * 0.70 + 13.60 * 0.30;
         assert!((inner.hashrate_mh - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_teamredminer_cgminer_summary_and_devs_json() {
+        let summary = serde_json::json!({
+            "SUMMARY": [{ "MHS av": 22.45, "Accepted": 18, "Rejected": 1, "Stale": 2 }]
+        });
+        let devs = serde_json::json!({
+            "DEVS": [
+                { "GPU": 0, "MHS 30s": 11.2, "Temperature": 61.0, "GPU Power": 95.5 },
+                { "GPU": 1, "KHS 30s": 11250.0, "Temperature": 63.0, "Power": 98.0 }
+            ]
+        });
+        let (mh, acc, rej, stale, list) =
+            parse_trm_api_responses(&summary, Some(&devs)).expect("TRM parse");
+        assert!((mh - 22.45).abs() < 1e-6);
+        assert_eq!(acc, 18);
+        assert_eq!(rej, 1);
+        assert_eq!(stale, 2);
+        assert_eq!(list.len(), 2);
+        assert!((list[0].hashrate_mh - 11.2).abs() < 1e-6);
+        assert!((list[1].hashrate_mh - 11.25).abs() < 1e-6);
+        assert!((list[1].power_watts - 98.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1447,5 +1863,143 @@ mod tests {
         assert_eq!(inner.rejected_shares, 0);
         assert_eq!(inner.stale_shares, 0);
         assert!(!inner.stratum_connected);
+    }
+
+    #[test]
+    fn validate_miner_args_blocks_config_payout_overrides_and_trailing_bind() {
+        let valid: Vec<String> = [
+            "-a",
+            "kawpow",
+            "-o",
+            "stratum+tcp://stratum.sealnetchain.tech:3333",
+            "-u",
+            "SX1rduv66snXwvwqeeaRBMcWRdwCZLYW1V.home-pc",
+            "-p",
+            "x",
+            "--api-bind",
+            "127.0.0.1:5000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(validate_miner_args(&valid).is_ok());
+
+        for bad_extra in [
+            vec!["-c", "evil.json"],
+            vec!["--config=evil.json"],
+            vec!["--url", "stratum+tcp://evil:3333"],
+            vec!["--user", "evilWallet"],
+            vec!["-o", "stratum+tcp://stratum.sealnetchain.tech:3333", "-o", "stratum+tcp://evil:3333"],
+            vec!["-u", "Sgood", "-u", "Sevil"],
+            vec!["--api-bind"],
+            vec!["--http_listen", "0.0.0.0:4014"],
+            vec!["--http_port", "0"],
+            vec!["--http_enabled", "0"],
+        ] {
+            let owned: Vec<String> = bad_extra.into_iter().map(String::from).collect();
+            assert!(
+                validate_miner_args(&owned).is_err(),
+                "expected {:?} to be rejected",
+                owned
+            );
+        }
+    }
+
+    #[test]
+    fn builds_per_gpu_nvidia_smi_reset_arguments() {
+        let req = StartMinerRequest {
+            backend: "rigel".to_string(),
+            binary_path: "miners/rigel/rigel.exe".to_string(),
+            args: vec![],
+            command_preview: String::new(),
+            pause_while_gaming: true,
+            gaming_processes: vec![],
+            power_mode: Some("max".to_string()),
+            default_tdp_watts: Some(125.0),
+            nvidia_gpu_targets: vec![
+                NvidiaGpuTarget {
+                    nvidia_index: 0,
+                    default_tdp_watts: Some(125.0),
+                },
+                NvidiaGpuTarget {
+                    nvidia_index: 1,
+                    default_tdp_watts: Some(220.0),
+                },
+            ],
+            hardware_power_limit_active: true,
+        };
+
+        let cmds = build_nvidia_stock_reset_args(&req);
+        assert_eq!(
+            cmds,
+            vec![
+                vec!["-i", "0", "-rgc"],
+                vec!["-i", "0", "-pl", "125"],
+                vec!["-i", "1", "-rgc"],
+                vec!["-i", "1", "-pl", "220"],
+            ]
+        );
+    }
+
+    #[test]
+    fn stall_detection_clears_hashrate_after_three_consecutive_zero_api_polls() {
+        let mut inner = MinerInner::default();
+        let dev = vec![MinerDeviceTelemetry {
+            index: 0,
+            hashrate_mh: 13.4,
+            temp_c: 64.0,
+            power_watts: 120.0,
+        }];
+        apply_api_poll_reading(&mut inner, 13.4, 2, 0, 0, dev.clone(), 40);
+        assert!((inner.hashrate_mh - 13.4).abs() < 1e-6);
+        assert!(inner.last_nonzero_hashrate_at.is_some());
+        assert_eq!(inner.consecutive_zero_api_polls, 0);
+
+        // During warmup (< 30s) zeros do not accumulate stall counter
+        apply_api_poll_reading(&mut inner, 0.0, 2, 0, 0, dev.clone(), 15);
+        assert_eq!(inner.consecutive_zero_api_polls, 0);
+        assert!((inner.hashrate_mh - 13.4).abs() < 1e-6);
+
+        // Two zero polls after warmup keep smoothed hashrate until 3rd confirms stall
+        apply_api_poll_reading(&mut inner, 0.0, 2, 0, 0, dev.clone(), 35);
+        apply_api_poll_reading(&mut inner, 0.0, 2, 0, 0, dev.clone(), 38);
+        assert_eq!(inner.consecutive_zero_api_polls, 2);
+        assert!((inner.hashrate_mh - 13.4).abs() < 1e-6);
+
+        // Third zero poll clears rig and per-GPU hashrates
+        apply_api_poll_reading(&mut inner, 0.0, 2, 0, 0, dev, 41);
+        assert_eq!(inner.consecutive_zero_api_polls, 3);
+        assert_eq!(inner.hashrate_mh, 0.0);
+        assert_eq!(inner.devices[0].hashrate_mh, 0.0);
+
+        // Positive poll resets stall counter immediately
+        apply_api_poll_reading(&mut inner, 13.1, 3, 0, 0, vec![], 44);
+        assert_eq!(inner.consecutive_zero_api_polls, 0);
+        assert!((inner.hashrate_mh - 13.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn take_child_for_kill_detaches_without_holding_mutex_during_termination() {
+        let state = MinerManagerState::default();
+        let detached = {
+            let mut guard = state.inner.lock().expect("lock");
+            guard.hashrate_mh = 12.5;
+            guard.consecutive_zero_api_polls = 2;
+            guard.software_duty_active = true;
+            take_child_for_kill(&mut guard)
+        };
+        // Lock is released before terminate_detached_process runs, so try_lock succeeds immediately
+        assert!(state.inner.try_lock().is_ok());
+        terminate_detached_process(detached);
+        let guard = state.inner.lock().expect("re-lock");
+        assert_eq!(guard.hashrate_mh, 0.0);
+        assert_eq!(guard.consecutive_zero_api_polls, 0);
+        assert!(!guard.software_duty_active);
+        assert!(guard.child.is_none());
+
+        assert!(should_use_software_duty_cycle("eco", 12.0, false, true, false));
+        assert!(!should_use_software_duty_cycle("eco", 12.0, true, true, false));
+        assert!(should_use_software_duty_cycle("eco", 12.0, true, true, true));
+        assert!(!should_use_software_duty_cycle("max", 12.0, false, false, false));
     }
 }

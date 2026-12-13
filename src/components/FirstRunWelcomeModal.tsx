@@ -48,7 +48,7 @@ export function FirstRunWelcomeModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="welcome-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
     >
       <div className="relative w-full max-w-2xl overflow-hidden rounded-3xl border border-[#D4AF37]/35 bg-gradient-to-br from-[#123125] via-[#0B1F17] to-[#07140F] p-6 shadow-[0_24px_70px_rgba(0,0,0,0.65)]">
         <button

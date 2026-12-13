@@ -35,6 +35,7 @@ import {
 import {
   fetchLiveNetworkOverview,
   fetchPoolTrackerState,
+  fetchSharedNetworkSnapshots,
   fetchWalletExplorerState,
   type LiveNetworkOverview,
   type PoolTrackerState,
@@ -133,7 +134,9 @@ export function App() {
   const [previewHashing, setPreviewHashing] = useState(false);
   const [actionFriendlyError, setActionFriendlyError] =
     useState<FriendlyMinerError | null>(null);
-  const [rawLogsOpen, setRawLogsOpen] = useState(false);
+  const [rawLogsOpen, setRawLogsOpen] = useState<boolean>(
+    () => preferences.showRawLogs
+  );
   const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -159,10 +162,14 @@ export function App() {
   const splashStartRef = useRef(Date.now());
   const splashCompletedRef = useRef(false);
   const scheduleStartedRef = useRef(false);
+  const manualOverrideDuringWindowRef = useRef(false);
+  const minerStatusRef = useRef(minerStatus);
+  minerStatusRef.current = minerStatus;
   const lastConfirmedPaidRef = useRef<number | null>(null);
   const latestHashrateRef = useRef(0);
   const lastValidDailySlntRef = useRef(0);
   latestHashrateRef.current = minerStatus.hashrateMh;
+  const [walletManuallyLocked, setWalletManuallyLocked] = useState(false);
 
   const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
     try {
@@ -448,6 +455,7 @@ export function App() {
 
       setQuickPauseUntil(null);
       setQuickPauseRemainingMs(0);
+      manualOverrideDuringWindowRef.current = false;
 
       if (isNativeRuntime) {
         if (!selectedBackend) {
@@ -539,20 +547,33 @@ export function App() {
 
   const handleStartOrStop = useCallback(async () => {
     if (quickPauseRemainingMs > 0) {
+      manualOverrideDuringWindowRef.current = false;
       await startMiningWithMode();
       return;
     }
     if (minerStatus.running || minerStatus.pausedForGame) {
       scheduleStartedRef.current = false;
+      const inScheduledWindow =
+        preferences.scheduleEnabled &&
+        isWithinMiningSchedule(
+          new Date(),
+          preferences.scheduleStart,
+          preferences.scheduleEnd
+        );
+      manualOverrideDuringWindowRef.current = inScheduledWindow;
       await stopMiningCleanly();
     } else {
       scheduleStartedRef.current = false;
+      manualOverrideDuringWindowRef.current = false;
       await startMiningWithMode();
     }
   }, [
     quickPauseRemainingMs,
     minerStatus.running,
     minerStatus.pausedForGame,
+    preferences.scheduleEnabled,
+    preferences.scheduleStart,
+    preferences.scheduleEnd,
     startMiningWithMode,
     stopMiningCleanly,
   ]);
@@ -686,10 +707,13 @@ export function App() {
 
     if (minerStatus.running || previewHashing) {
       setSwitchingProfile(true);
-      await stopMiningCleanly();
-      await startMiningWithMode(mode);
-      setSwitchingProfile(false);
-      showToast(`Switched GPU Mode to ${mode.toUpperCase()}`);
+      try {
+        await stopMiningCleanly();
+        await startMiningWithMode(mode);
+        showToast(`Switched GPU Mode to ${mode.toUpperCase()}`);
+      } finally {
+        setSwitchingProfile(false);
+      }
     }
   }
 
@@ -714,10 +738,13 @@ export function App() {
 
     if (minerStatus.running || previewHashing) {
       setSwitchingProfile(true);
-      await stopMiningCleanly();
-      await startMiningWithMode(undefined, nextIndices);
-      setSwitchingProfile(false);
-      showToast(`Updated active GPUs (${nextIndices.length} active)`);
+      try {
+        await stopMiningCleanly();
+        await startMiningWithMode(undefined, nextIndices);
+        showToast(`Updated active GPUs (${nextIndices.length} active)`);
+      } finally {
+        setSwitchingProfile(false);
+      }
     }
   }
 
@@ -726,6 +753,7 @@ export function App() {
     if (hours === 0) {
       setQuickPauseUntil(null);
       setQuickPauseRemainingMs(0);
+      manualOverrideDuringWindowRef.current = false;
       await startMiningWithMode();
       return;
     }
@@ -758,6 +786,7 @@ export function App() {
 
   // Background Scheduled Mining Window (e.g. 23:00 - 07:00)
   useEffect(() => {
+    manualOverrideDuringWindowRef.current = false;
     if (!preferences.scheduleEnabled) {
       scheduleStartedRef.current = false;
       return;
@@ -769,12 +798,21 @@ export function App() {
         preferences.scheduleStart,
         preferences.scheduleEnd
       );
-      if (inWindow && !minerStatus.running && !minerStatus.pausedForGame) {
+      if (!inWindow) {
+        manualOverrideDuringWindowRef.current = false;
+      }
+      const status = minerStatusRef.current;
+      if (
+        inWindow &&
+        !manualOverrideDuringWindowRef.current &&
+        !status.running &&
+        !status.pausedForGame
+      ) {
         if (isValidSealNetAddress(payoutAddress)) {
           scheduleStartedRef.current = true;
           void startMiningWithMode();
         }
-      } else if (!inWindow && scheduleStartedRef.current && minerStatus.running) {
+      } else if (!inWindow && scheduleStartedRef.current && status.running) {
         scheduleStartedRef.current = false;
         void stopMiningCleanly();
       }
@@ -787,8 +825,6 @@ export function App() {
     preferences.scheduleStart,
     preferences.scheduleEnd,
     quickPauseUntil,
-    minerStatus.running,
-    minerStatus.pausedForGame,
     payoutAddress,
     startMiningWithMode,
     stopMiningCleanly,
@@ -810,15 +846,17 @@ export function App() {
             progress: 92,
           }).catch(() => undefined);
         }
+        const snapshots = await fetchSharedNetworkSnapshots(config);
         const [ov, pool, walletData] = await Promise.all([
-          fetchLiveNetworkOverview(config),
+          fetchLiveNetworkOverview(config, snapshots),
           fetchPoolTrackerState(
             isValidSealNetAddress(payoutAddress) ? payoutAddress : "",
             latestHashrateRef.current,
-            config
+            config,
+            snapshots
           ),
           isValidSealNetAddress(payoutAddress)
-            ? fetchWalletExplorerState(payoutAddress, config)
+            ? fetchWalletExplorerState(payoutAddress, config, snapshots)
             : Promise.resolve(null),
         ]);
         if (!active) return;
@@ -1090,6 +1128,7 @@ export function App() {
           setSettingsOpen(true);
         }}
         onLockWallet={() => {
+          setWalletManuallyLocked(true);
           setActiveWallet(null);
           showToast("Wallet locked");
         }}
@@ -1202,6 +1241,7 @@ export function App() {
             <WalletTab
               config={config}
               activeWallet={activeWallet}
+              manuallyLocked={walletManuallyLocked}
               focusSection={
                 activeView === "activity"
                   ? "activity"
@@ -1211,7 +1251,17 @@ export function App() {
                       ? "send"
                       : "all"
               }
-              onWalletUnlocked={setActiveWallet}
+              onWalletUnlocked={(wallet) => {
+                if (wallet) {
+                  setWalletManuallyLocked(false);
+                }
+                setActiveWallet(wallet);
+              }}
+              onLockWallet={() => {
+                setWalletManuallyLocked(true);
+                setActiveWallet(null);
+                showToast("Wallet locked");
+              }}
               onVaultChanged={setStoredVault}
               onExplorerStateChanged={(next) => {
                 if (!next) {
@@ -1292,7 +1342,10 @@ export function App() {
         }}
         onClose={() => setSettingsOpen(false)}
         onConfigUpdated={setConfig}
-        onPreferencesUpdated={setPreferences}
+        onPreferencesUpdated={(nextPrefs) => {
+          setPreferences(nextPrefs);
+          setRawLogsOpen(nextPrefs.showRawLogs);
+        }}
       />
 
       {/* In-App Auto-Update Modal */}
