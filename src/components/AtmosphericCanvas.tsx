@@ -734,7 +734,7 @@ export function AtmosphericCanvas({
 
           {currentHeight > 0 && currentHeight < 30_000 ? (
             <div
-              title={`Core v1.0.3 coinbase maturity upgrade at Block 30,000 (${(
+              title={`Core v1.0.4 coinbase maturity upgrade at Block 30,000 (${(
                 30_000 - currentHeight
               ).toLocaleString()} blocks remaining)`}
               className="mt-2.5 rounded-lg border border-white/[0.07] bg-[#0B2017] px-2 py-1.5"
@@ -756,7 +756,7 @@ export function AtmosphericCanvas({
             </div>
           ) : immatureCoinbaseSlnt > 0 ? (
             <div
-              title="Newly mined rewards unlock after 100 confirmations (Core v1.0.3)"
+              title="Newly mined rewards unlock after 100 confirmations (Core v1.0.4)"
               className="mt-2.5 rounded-lg border border-[#F59E0B]/25 bg-[#2A1D0B]/70 px-2 py-1.5 font-mono text-[10px]"
             >
               <div className="flex items-center justify-between text-[#FDE68A]">

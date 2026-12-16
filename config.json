@@ -1,6 +1,6 @@
 {
   "appName": "SealNet Desktop",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "network": {
     "name": "SealNet Mainnet",
     "ticker": "SLNT",

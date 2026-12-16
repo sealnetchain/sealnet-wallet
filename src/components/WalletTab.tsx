@@ -1846,7 +1846,7 @@ export function WalletTab({
                 <span>
                   {(explorerState?.immatureCoinbaseSlnt ?? 0).toFixed(4)} SLNT
                   is in immature block rewards and cannot be spent until
-                  reaching 100 confirmations (SealNet Core v1.0.3 maturity rule).
+                  reaching 100 confirmations (SealNet Core v1.0.4 maturity rule).
                 </span>
               </div>
             )}

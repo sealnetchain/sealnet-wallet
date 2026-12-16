@@ -241,7 +241,7 @@ describe("SealNet Desktop Wallet & Cryptography", () => {
     expect(sweepTx.amountSent).toBe(maxSendable);
   });
 
-  it("enforces Core v1.0.3 100-block coinbase maturity and confirmation filters", () => {
+  it("enforces Core v1.0.4 100-block coinbase maturity and confirmation filters", () => {
     const sender = deriveWalletFromMnemonic(generateMnemonic12());
     const receiver = deriveWalletFromMnemonic(generateMnemonic12());
     const p2pkhHex = Buffer.from(
