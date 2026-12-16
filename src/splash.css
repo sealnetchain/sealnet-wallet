@@ -67,6 +67,19 @@ body {
   color: #d4af37;
 }
 
+.version-pill {
+  margin-top: 6px;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  border: 1px solid rgba(212, 175, 55, 0.3);
+  background-color: rgba(8, 25, 19, 0.72);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #f3e5ab;
+}
+
 .progress-track {
   position: relative;
   width: 248px;

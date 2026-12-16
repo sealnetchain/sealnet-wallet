@@ -1,10 +1,10 @@
 use crate::miner_installer::{resolve_existing_miner_binary, validate_backend};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 use sysinfo::System;
@@ -581,11 +581,10 @@ fn parse_hashrate_mh_from_log(lower: &str) -> Option<f64> {
 }
 
 fn has_per_gpu_marker(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for i in 0..bytes.len() {
+    for (i, _) in lower.char_indices() {
         // Match `gpu0`, `gpu1`, `gpu2`, `gpu #0`, `gpu 2`, etc.
-        if lower[i..].starts_with("gpu") {
-            let mut rest = lower[i + 3..].trim_start();
+        if let Some(after_gpu) = lower[i..].strip_prefix("gpu") {
+            let mut rest = after_gpu.trim_start();
             if let Some(after_hash) = rest.strip_prefix('#') {
                 rest = after_hash.trim_start();
             }
@@ -860,6 +859,34 @@ fn spawn_duty_cycle_controller(inner_arc: &Arc<Mutex<MinerInner>>, pid: u32, gen
     });
 }
 
+fn consume_pipe_lines_lossy<R: Read>(pipe: R, shared: &Arc<Mutex<MinerInner>>) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                if let Ok(mut guard) = shared.lock() {
+                    parse_miner_log_line(&mut guard, &line);
+                    push_log(&mut guard, line);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_pipe_log_reader<R: Read + Send + 'static>(pipe: R, shared: Arc<Mutex<MinerInner>>) {
+    thread::spawn(move || {
+        consume_pipe_lines_lossy(pipe, &shared);
+    });
+}
+
 fn spawn_child_process(
     app: &AppHandle,
     inner_arc: &Arc<Mutex<MinerInner>>,
@@ -881,6 +908,7 @@ fn spawn_child_process(
 
     let mut cmd = Command::new(&resolved);
     cmd.args(&safe_args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -901,29 +929,11 @@ fn spawn_child_process(
     };
 
     if let Some(stdout) = child.stdout.take() {
-        let shared = Arc::clone(inner_arc);
-        thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut guard) = shared.lock() {
-                    parse_miner_log_line(&mut guard, &line);
-                    push_log(&mut guard, line);
-                }
-            }
-        });
+        spawn_pipe_log_reader(stdout, Arc::clone(inner_arc));
     }
 
     if let Some(stderr) = child.stderr.take() {
-        let shared = Arc::clone(inner_arc);
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut guard) = shared.lock() {
-                    parse_miner_log_line(&mut guard, &line);
-                    push_log(&mut guard, line);
-                }
-            }
-        });
+        spawn_pipe_log_reader(stderr, Arc::clone(inner_arc));
     }
 
     let child_pid = child.id();
@@ -1248,13 +1258,24 @@ pub fn set_game_guard(
     Ok(())
 }
 
+static LOCAL_API_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+fn local_miner_api_client() -> Option<&'static reqwest::Client> {
+    LOCAL_API_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_millis(1500))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 async fn poll_local_miner_api(
     backend: &str,
 ) -> Option<(f64, u64, u64, u64, Vec<MinerDeviceTelemetry>)> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-        .ok()?;
+    let client = local_miner_api_client()?;
 
     if backend == "rigel" {
         let val: serde_json::Value = client
@@ -1607,7 +1628,11 @@ pub async fn get_miner_status(
     }
 
     if should_check_game && game_check_due {
-        let detected = find_running_game(&processes);
+        let procs_clone = processes.clone();
+        let detected = tokio::task::spawn_blocking(move || find_running_game(&procs_clone))
+            .await
+            .ok()
+            .flatten();
         if let Ok(mut guard) = state.inner.lock() {
             guard.last_game_check_at = Some(Instant::now());
         }
@@ -2001,5 +2026,21 @@ mod tests {
         assert!(!should_use_software_duty_cycle("eco", 12.0, true, true, false));
         assert!(should_use_software_duty_cycle("eco", 12.0, true, true, true));
         assert!(!should_use_software_duty_cycle("max", 12.0, false, false, false));
+    }
+
+    #[test]
+    fn consume_pipe_lines_lossy_survives_non_utf8_and_utf8_degree_bytes() {
+        let state = MinerManagerState::default();
+        // Simulate both UTF-8 '°' (Rigel's 5s stats row) and Windows-1252 degree byte (0xB0)
+        let mut raw = Vec::new();
+        raw.extend_from_slice("|0|GTX 1660 SUPER|72.6W|   47°C|   n/a|70%|1950MHz|\r\n".as_bytes());
+        raw.extend_from_slice(b"|0|GTX 1660 SUPER|72.6W|   48");
+        raw.push(0xB0);
+        raw.extend_from_slice(b"C|\r\n|          Total: 13.77 MH/s|21.48 MH/s|  1|  0|142.4 KH/W|\r\n");
+
+        consume_pipe_lines_lossy(std::io::Cursor::new(raw), &state.inner);
+        let guard = state.inner.lock().expect("lock must remain unpoisoned");
+        assert_eq!(guard.logs.len(), 3);
+        assert!((guard.hashrate_mh - 13.77).abs() < 1e-6);
     }
 }

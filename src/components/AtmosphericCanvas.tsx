@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { BlockchainVisual } from "./BlockchainVisual";
 import type { IntensityPreset } from "../lib/config";
-import type { LiveNetworkOverview } from "../lib/explorer-api";
+import { openExternalUrl, type LiveNetworkOverview } from "../lib/explorer-api";
 import type {
   FriendlyMinerError,
   GpuDevice,
@@ -34,8 +34,12 @@ interface AtmosphericCanvasProps {
   acceptedShares: number;
   gpu: GpuDevice | null;
   networkOverview: LiveNetworkOverview | null;
+  immatureCoinbaseSlnt?: number;
+  explorerBaseUrl?: string;
   minerStatus: MinerRuntimeStatus;
   isReconnecting?: boolean;
+  poolReachable?: boolean;
+  explorerReachable?: boolean;
   friendlyError: FriendlyMinerError | null;
   minersFolder: string | null;
   settingUpMiner: string | null;
@@ -78,13 +82,40 @@ const ChainTipTimer = memo(function ChainTipTimer({
     return () => window.clearInterval(id);
   }, [paused]);
 
+  const pacePct = Math.min(100, Math.round((blockSeconds / 60) * 100));
+  const isOverTarget = blockSeconds > 60;
+
   return (
-    <div className="mt-0.5 font-mono text-[11px] text-[#10B981] tabular-nums">
-      {String(Math.floor(blockSeconds / 60)).padStart(2, "0")}:
-      {String(blockSeconds % 60).padStart(2, "0")} / 60s
+    <div className="mt-0.5 space-y-1">
+      <div
+        className={`font-mono text-[11px] tabular-nums ${
+          isOverTarget ? "text-[#F59E0B]" : "text-[#10B981]"
+        }`}
+      >
+        {String(Math.floor(blockSeconds / 60)).padStart(2, "0")}:
+        {String(blockSeconds % 60).padStart(2, "0")} / 60s
+      </div>
+      <div
+        aria-hidden="true"
+        className="h-0.5 w-full overflow-hidden rounded-full bg-white/10"
+      >
+        <div
+          className={`h-full rounded-full transition-[width] duration-500 ease-linear ${
+            isOverTarget ? "bg-[#F59E0B]" : "bg-[#10B981]"
+          }`}
+          style={{ width: `${Math.max(4, pacePct)}%` }}
+        />
+      </div>
     </div>
   );
 });
+
+function formatBlockSolveDelta(deltaSec: number): string {
+  if (deltaSec < 60) return `${deltaSec}s`;
+  const mins = Math.floor(deltaSec / 60);
+  const secs = deltaSec % 60;
+  return secs > 0 ? `${mins}m${String(secs).padStart(2, "0")}s` : `${mins}m`;
+}
 
 export function AtmosphericCanvas({
   isMining,
@@ -96,8 +127,12 @@ export function AtmosphericCanvas({
   acceptedShares,
   gpu,
   networkOverview,
+  immatureCoinbaseSlnt = 0,
+  explorerBaseUrl = "https://explorer.sealnetchain.tech",
   minerStatus,
   isReconnecting = false,
+  poolReachable = true,
+  explorerReachable = true,
   friendlyError,
   minersFolder,
   settingUpMiner,
@@ -293,6 +328,8 @@ export function AtmosphericCanvas({
           currentHeight - 2,
           currentHeight - 3,
           currentHeight - 4,
+          currentHeight - 5,
+          currentHeight - 6,
         ]
       : [];
 
@@ -464,8 +501,19 @@ export function AtmosphericCanvas({
         }}
       />
 
-      {/* Main Content Area (Leaves room on right for Chain Tip Ruler) */}
-      <div className="relative z-10 flex flex-1 flex-col justify-between p-5 pr-36 sm:p-6 sm:pr-44">
+      {/* Static Blueprint Dot Matrix (0% GPU/animation cost) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 opacity-60"
+        style={{
+          backgroundImage:
+            "radial-gradient(rgba(16, 185, 129, 0.12) 1px, transparent 1px)",
+          backgroundSize: "24px 24px",
+        }}
+      />
+
+      {/* Main Content Area (Leaves room on right for Chrono Block Tape) */}
+      <div className="relative z-10 flex flex-1 flex-col justify-between p-5 pr-40 sm:p-6 sm:pr-48">
         {/* Top Atmospheric Status Row + Reconnecting / Latest Share Pill */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -492,22 +540,42 @@ export function AtmosphericCanvas({
               </span>
             </div>
 
-            {isReconnecting && (
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/45 bg-[#2A1D0B] px-3 py-1 text-[11px] font-semibold text-[#FDE68A]">
+            {isReconnecting ? (
+              <div
+                title={`Pool: ${poolReachable ? "Online" : "Offline"} · Explorer: ${explorerReachable ? "Online" : "Offline"}`}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/45 bg-[#2A1D0B] px-3 py-1 text-[11px] font-semibold text-[#FDE68A]"
+              >
                 <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
                 <span>Offline / Reconnecting...</span>
               </div>
-            )}
+            ) : !poolReachable || !explorerReachable ? (
+              <div
+                title={`Pool: ${poolReachable ? "Online" : "Offline"} · Explorer: ${explorerReachable ? "Online" : "Offline"}`}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/35 bg-[#2A1D0B]/90 px-3 py-1 text-[11px] font-semibold text-[#FDE68A]"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
+                <span>
+                  {!poolReachable
+                    ? "Explorer Online · Pool Reconnecting"
+                    : "Pool Online · Explorer Reconnecting"}
+                </span>
+              </div>
+            ) : null}
           </div>
 
-          {lastSharePill && (
-            <div
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold ${shareOutcomeClasses(lastSharePill.kind)}`}
-            >
-              <ShareOutcomeIcon kind={lastSharePill.kind} />
-              <span>{lastSharePill.text}</span>
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            {lastSharePill && (
+              <div
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold ${shareOutcomeClasses(lastSharePill.kind)}`}
+              >
+                <ShareOutcomeIcon kind={lastSharePill.kind} />
+                <span>{lastSharePill.text}</span>
+              </div>
+            )}
+            <span className="hidden select-none rounded-full border border-white/10 bg-[#07150F]/80 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-[#94A3B8]/80 lg:inline-flex">
+              KAWPOW · 60s · 21M CAP
+            </span>
+          </div>
         </div>
 
         {/* Upper Hero Hashrate Readout */}
@@ -610,7 +678,7 @@ export function AtmosphericCanvas({
             </div>
           </div>
         ) : (
-          <div className="relative my-auto flex w-full items-center justify-center py-2">
+          <div className="relative flex min-h-0 w-full flex-1 items-center justify-center py-1">
             <BlockchainVisual
               isMining={isMining}
               isPaused={isPaused}
@@ -618,6 +686,13 @@ export function AtmosphericCanvas({
               gpuMode={gpuMode}
               acceptedShares={acceptedShares}
               blockHeight={currentHeight}
+              latestBlocks={networkOverview?.latestBlocks}
+              onInspectBlock={(blk) => {
+                const base = explorerBaseUrl.replace(/\/+$/, "");
+                void openExternalUrl(
+                  `${base}/?q=${encodeURIComponent(String(blk))}`
+                );
+              }}
             />
           </div>
         )}
@@ -637,10 +712,10 @@ export function AtmosphericCanvas({
         </div>
       </div>
 
-      {/* Right-Edge Vertical Block Height Ruler */}
+      {/* Right-Edge Chrono Block Tape */}
       <aside
         aria-label="Live Block Height Ruler"
-        className="absolute top-0 right-0 bottom-0 z-20 flex w-32 flex-col justify-between border-l border-[#D4AF37]/15 bg-[#07150F]/[0.94] px-3 py-4 sm:w-40 sm:px-3.5"
+        className="absolute top-0 right-0 bottom-0 z-20 flex w-36 flex-col justify-between border-l border-[#D4AF37]/15 bg-[#07150F]/[0.94] px-3 py-4 sm:w-44 sm:px-3.5"
       >
         <div>
           <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#D4AF37]">
@@ -656,50 +731,140 @@ export function AtmosphericCanvas({
             blockHeight={currentHeight}
             paused={isHiddenOrMinimized || showRawLogs}
           />
+
+          {currentHeight > 0 && currentHeight < 30_000 ? (
+            <div
+              title={`Core v1.0.3 coinbase maturity upgrade at Block 30,000 (${(
+                30_000 - currentHeight
+              ).toLocaleString()} blocks remaining)`}
+              className="mt-2.5 rounded-lg border border-white/[0.07] bg-[#0B2017] px-2 py-1.5"
+            >
+              <div className="flex items-center justify-between font-mono text-[10px] tabular-nums">
+                <span className="font-semibold text-[#CBD5E1]">#30,000</span>
+                <span className="text-[#F3E5AB]">
+                  ~{((30_000 - currentHeight) / 1440).toFixed(1)}d
+                </span>
+              </div>
+              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-[#D4AF37]/80"
+                  style={{
+                    width: `${Math.min(100, Math.round((currentHeight / 30_000) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          ) : immatureCoinbaseSlnt > 0 ? (
+            <div
+              title="Newly mined rewards unlock after 100 confirmations (Core v1.0.3)"
+              className="mt-2.5 rounded-lg border border-[#F59E0B]/25 bg-[#2A1D0B]/70 px-2 py-1.5 font-mono text-[10px]"
+            >
+              <div className="flex items-center justify-between text-[#FDE68A]">
+                <span>Maturing</span>
+                <span>{immatureCoinbaseSlnt.toFixed(1)} SLNT</span>
+              </div>
+            </div>
+          ) : null}
         </div>
 
-        {/* Vertical Ruler Ticks */}
-        <div className="my-3 flex flex-1 flex-col justify-center gap-2.5 border-r border-white/15 pr-2.5">
+        {/* Graduated Vernier Ruler */}
+        <div className="my-3 flex flex-1 flex-col justify-between border-r border-white/15 pr-2.5">
           {rulerBlocks.length > 0 ? (
-            rulerBlocks.map((blk) => {
-              const isTip = blk === currentHeight;
-              const isFuture = blk > currentHeight;
-              return (
-                <div
-                  key={blk}
-                  className="flex items-center justify-end gap-2 font-mono text-[11px] tabular-nums"
-                >
-                  <span
-                    className={
-                      isTip
-                        ? "rounded bg-[#D4AF37] px-1.5 py-0.5 text-[11px] font-extrabold text-[#07150F]"
-                        : isFuture
-                          ? "text-[#94A3B8]/40"
-                          : "text-[#CBD5E1]"
-                    }
+            (() => {
+              const latest = networkOverview?.latestBlocks ?? [];
+              const metaByHeight = new Map<
+                number,
+                { deltaSec: number | null; txCount: number }
+              >();
+              for (let i = 0; i < latest.length; i++) {
+                const cur = latest[i];
+                const prev = latest[i + 1];
+                const deltaSec =
+                  prev && cur.time > 0 && prev.time > 0
+                    ? Math.max(1, cur.time - prev.time)
+                    : null;
+                metaByHeight.set(cur.height, { deltaSec, txCount: cur.txCount });
+              }
+              const explorerRoot = explorerBaseUrl.replace(/\/+$/, "");
+
+              return rulerBlocks.map((blk, idx) => {
+                const isTip = blk === currentHeight;
+                const isFuture = blk > currentHeight;
+                const meta = metaByHeight.get(blk);
+                const deltaSec = meta?.deltaSec ?? null;
+                const tooltip = isFuture
+                  ? `Upcoming block #${blk.toLocaleString()}`
+                  : `Block #${blk.toLocaleString()}${
+                      meta ? ` · ${meta.txCount} tx` : ""
+                    }${
+                      deltaSec !== null
+                        ? ` · Mined in ${formatBlockSolveDelta(deltaSec)}`
+                        : ""
+                    } — Open in Explorer`;
+
+                return (
+                  <div
+                    key={blk}
+                    className="flex flex-1 flex-col justify-between"
                   >
-                    #{blk.toLocaleString()}
-                  </span>
-                  <span
-                    className={`h-0.5 rounded-full ${
-                      isTip
-                        ? "w-3.5 bg-[#D4AF37]"
-                        : isFuture
-                          ? "w-1.5 bg-white/15"
-                          : "w-2 bg-[#10B981]/55"
-                    }`}
-                  />
-                </div>
-              );
-            })
+                    <div className="flex items-center justify-end gap-2 font-mono text-[11px] tabular-nums">
+                      {isFuture ? (
+                        <span
+                          title={tooltip}
+                          className="text-[#94A3B8]/40"
+                        >
+                          #{blk.toLocaleString()}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          title={tooltip}
+                          onClick={() =>
+                            void openExternalUrl(
+                              `${explorerRoot}/?q=${encodeURIComponent(String(blk))}`
+                            )
+                          }
+                          className={`cursor-pointer transition-colors ${
+                            isTip
+                              ? "rounded bg-[#D4AF37] px-1.5 py-0.5 text-[11px] font-extrabold text-[#07150F] hover:bg-[#F59E0B]"
+                              : "text-[#CBD5E1] hover:text-[#F3E5AB]"
+                          }`}
+                        >
+                          #{blk.toLocaleString()}
+                        </button>
+                      )}
+
+                      <span
+                        className={`h-0.5 rounded-full ${
+                          isTip
+                            ? "w-3.5 bg-[#D4AF37]"
+                            : isFuture
+                              ? "w-1.5 bg-white/15"
+                              : "w-2.5 bg-[#10B981]/60"
+                        }`}
+                      />
+                    </div>
+
+                    {idx < rulerBlocks.length - 1 && (
+                      <div
+                        aria-hidden="true"
+                        className="my-auto flex justify-end pr-0"
+                      >
+                        <span className="h-px w-1.5 bg-white/15" />
+                      </div>
+                    )}
+                  </div>
+                );
+              });
+            })()
           ) : (
-            <div className="text-right font-mono text-[11px] text-[#94A3B8]">
+            <div className="my-auto text-right font-mono text-[11px] text-[#94A3B8]">
               Waiting for tip...
             </div>
           )}
         </div>
 
-        {/* Difficulty & Network Speed */}
+        {/* Difficulty, Network Speed, Peers & Share */}
         <div className="space-y-2 border-t border-white/10 pt-2.5 text-[11px]">
           <div>
             <div className="flex items-center gap-1 font-bold uppercase tracking-wider text-[#94A3B8]">
@@ -721,6 +886,31 @@ export function AtmosphericCanvas({
               {networkOverview?.networkHashrateMh
                 ? `${networkOverview.networkHashrateMh.toFixed(2)} MH/s`
                 : "—"}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 border-t border-white/[0.06] pt-2">
+            <div>
+              <div className="text-[9px] font-bold uppercase tracking-wider text-[#94A3B8]">
+                Peers
+              </div>
+              <div className="font-mono text-[11px] font-bold text-[#CBD5E1] tabular-nums">
+                {networkOverview?.connections
+                  ? networkOverview.connections
+                  : "—"}
+              </div>
+            </div>
+            <div>
+              <div className="text-[9px] font-bold uppercase tracking-wider text-[#94A3B8]">
+                {isMining && hashrateMh > 0 ? "Your Share" : "Pool Fee"}
+              </div>
+              <div className="font-mono text-[11px] font-bold text-[#F3E5AB] tabular-nums">
+                {isMining &&
+                hashrateMh > 0 &&
+                (networkOverview?.networkHashrateMh ?? 0) > 0
+                  ? `${((hashrateMh / networkOverview!.networkHashrateMh) * 100).toFixed(1)}%`
+                  : "0%"}
+              </div>
             </div>
           </div>
         </div>

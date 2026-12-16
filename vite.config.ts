@@ -32,6 +32,12 @@ export default defineConfig({
         secure: true,
         rewrite: (p) => p.replace(/^\/proxy\/pool/, ""),
       },
+      "/proxy/website": {
+        target: "https://www.sealnetchain.tech",
+        changeOrigin: true,
+        secure: true,
+        rewrite: (p) => p.replace(/^\/proxy\/website/, ""),
+      },
     },
     watch: {
       ignored: ["**/src-tauri/**"],

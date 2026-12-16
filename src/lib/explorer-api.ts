@@ -18,6 +18,14 @@ export interface WalletTxHistoryItem {
   assetDeltas?: { name: string; delta: number }[];
 }
 
+export interface OverviewBlockSummary {
+  height: number;
+  hash: string;
+  time: number;
+  txCount: number;
+  size?: number;
+}
+
 export interface LiveNetworkOverview {
   isLive: boolean;
   blockHeight: number;
@@ -27,6 +35,8 @@ export interface LiveNetworkOverview {
   activeMiners: number;
   activeWorkers: number;
   blockRewardSlnt: number;
+  connections?: number;
+  latestBlocks?: OverviewBlockSummary[];
   updatedAt: string;
 }
 
@@ -99,6 +109,9 @@ function toBrowserProxyUrl(url: string): string {
   if (url.startsWith("https://pool.sealnetchain.tech")) {
     return url.replace("https://pool.sealnetchain.tech", "/proxy/pool");
   }
+  if (url.startsWith("https://www.sealnetchain.tech")) {
+    return url.replace("https://www.sealnetchain.tech", "/proxy/website");
+  }
   return url;
 }
 
@@ -142,10 +155,68 @@ function deriveKawpowNetHashMh(difficulty: number, blockTimeSec = 60): number {
   return (difficulty * 4294967296) / blockTimeSec / 1_000_000;
 }
 
+const WEBSITE_NETWORK_STATS_URL = "https://www.sealnetchain.tech/api/network-stats";
+
 export interface SharedNetworkSnapshots {
   overviewRes: HttpResponseOutput | null;
   explorerStatsRes: HttpResponseOutput | null;
   poolStatsRes: HttpResponseOutput | null;
+  websiteStatsRes?: HttpResponseOutput | null;
+}
+
+export interface TxHydrationProgress {
+  completed: number;
+  total: number;
+}
+
+export function countUncachedWalletTxIds(txidsNewestFirst: string[]): number {
+  let count = 0;
+  for (const txid of txidsNewestFirst) {
+    if (!confirmedTxCache.has(txid)) count += 1;
+  }
+  return count;
+}
+
+export async function fetchFastWebsiteNetworkOverview(): Promise<LiveNetworkOverview | null> {
+  try {
+    const res = await smartHttp(WEBSITE_NETWORK_STATS_URL).catch(() => null);
+    if (!res?.ok) return null;
+    const ws = JSON.parse(res.body) as Record<string, unknown>;
+    const blockHeight = Number(ws.height ?? ws.blocks ?? 0) || 0;
+    const difficulty = Number(ws.difficulty ?? 0) || 0;
+    const directMh = Number(ws.networkHashrateMh ?? 0);
+    const rawHs = Number(ws.networkHashrateHs ?? ws.networkHashrate ?? 0);
+    let networkHashrateMh =
+      directMh > 0
+        ? directMh
+        : rawHs > 0
+          ? rawHs > 10_000
+            ? rawHs / 1_000_000
+            : rawHs
+          : 0;
+    if (networkHashrateMh <= 0 && difficulty > 0) {
+      networkHashrateMh = deriveKawpowNetHashMh(difficulty);
+    }
+    const blockRewardSlnt = Number(ws.blockReward ?? 5) || 5;
+    const connections = Number(ws.connections ?? 0) || 0;
+    if (blockHeight <= 0 && difficulty <= 0 && networkHashrateMh <= 0) {
+      return null;
+    }
+    return {
+      isLive: true,
+      blockHeight,
+      difficulty,
+      networkHashrateMh,
+      poolHashrateMh: 0,
+      activeMiners: 0,
+      activeWorkers: 0,
+      blockRewardSlnt,
+      connections: connections > 0 ? connections : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchSharedNetworkSnapshots(
@@ -167,13 +238,15 @@ export async function fetchSharedNetworkSnapshots(
     {}
   );
 
-  const [overviewRes, explorerStatsRes, poolStatsRes] = await Promise.all([
-    smartHttp(overviewUrl).catch(() => null),
-    smartHttp(explorerStatsUrl).catch(() => null),
-    smartHttp(statsUrl).catch(() => null),
-  ]);
+  const [overviewRes, explorerStatsRes, poolStatsRes, websiteStatsRes] =
+    await Promise.all([
+      smartHttp(overviewUrl).catch(() => null),
+      smartHttp(explorerStatsUrl).catch(() => null),
+      smartHttp(statsUrl).catch(() => null),
+      smartHttp(WEBSITE_NETWORK_STATS_URL).catch(() => null),
+    ]);
 
-  return { overviewRes, explorerStatsRes, poolStatsRes };
+  return { overviewRes, explorerStatsRes, poolStatsRes, websiteStatsRes };
 }
 
 export async function fetchLiveNetworkOverview(
@@ -183,12 +256,14 @@ export async function fetchLiveNetworkOverview(
   let overviewRes = shared?.overviewRes ?? null;
   let explorerStatsRes = shared?.explorerStatsRes ?? null;
   let statsRes = shared?.poolStatsRes ?? null;
+  let websiteStatsRes = shared?.websiteStatsRes ?? null;
 
   if (!shared) {
     const snapshots = await fetchSharedNetworkSnapshots(config);
     overviewRes = snapshots.overviewRes;
     explorerStatsRes = snapshots.explorerStatsRes;
     statsRes = snapshots.poolStatsRes;
+    websiteStatsRes = snapshots.websiteStatsRes ?? null;
   }
 
   let blockHeight = 0;
@@ -197,14 +272,111 @@ export async function fetchLiveNetworkOverview(
   let poolHashrateMh = 0;
   let activeMiners = 0;
   let activeWorkers = 0;
+  let blockRewardSlnt = 5;
+  let connections = 0;
+  let latestBlocks: OverviewBlockSummary[] = [];
   let isLive = false;
 
   if (overviewRes?.ok) {
     try {
       const ov = JSON.parse(overviewRes.body) as Record<string, unknown>;
-      blockHeight = Number(ov.height ?? ov.blocks ?? 0) || 0;
+      blockHeight =
+        Number(ov.blockHeight ?? ov.height ?? ov.blocks ?? 0) || 0;
       difficulty = Number(ov.difficulty ?? 0) || 0;
-      isLive = blockHeight > 0 || difficulty > 0;
+      connections = Number(ov.connections ?? 0) || 0;
+      if (Array.isArray(ov.latestBlocks)) {
+        latestBlocks = ov.latestBlocks
+          .map((item): OverviewBlockSummary | null => {
+            const b = item as Record<string, unknown>;
+            const h = Number(b.height ?? 0) || 0;
+            const time = Number(b.time ?? 0) || 0;
+            const hash = typeof b.hash === "string" ? b.hash : "";
+            const txCount = Number(b.txCount ?? 0) || 0;
+            const size = Number(b.size ?? 0) || undefined;
+            return h > 0 ? { height: h, hash, time, txCount, size } : null;
+          })
+          .filter((b): b is OverviewBlockSummary => b !== null)
+          .sort((a, b) => b.height - a.height);
+      }
+      const rawOvNet = Number(
+        ov.networkHashrateMh ?? ov.networkHashrate ?? ov.networkhashps ?? 0
+      );
+      if (rawOvNet > 0) {
+        networkHashrateMh =
+          ov.networkHashrateMh !== undefined
+            ? rawOvNet
+            : rawOvNet > 10_000
+              ? rawOvNet / 1_000_000
+              : rawOvNet;
+      }
+      isLive = blockHeight > 0 || difficulty > 0 || networkHashrateMh > 0;
+    } catch {
+      // Ignore parse error
+    }
+  }
+
+  // Tier 2 fallback: SealNet website live RPC stats if /api/overview failed or any core chain metric is missing
+  if (!overviewRes?.ok || blockHeight <= 0 || difficulty <= 0 || networkHashrateMh <= 0) {
+    if (!websiteStatsRes) {
+      websiteStatsRes = await smartHttp(WEBSITE_NETWORK_STATS_URL).catch(
+        () => null
+      );
+    }
+    if (websiteStatsRes?.ok) {
+      try {
+        const ws = JSON.parse(websiteStatsRes.body) as Record<string, unknown>;
+        if (!blockHeight) {
+          blockHeight =
+            Number(ws.blockHeight ?? ws.height ?? ws.blocks ?? 0) || 0;
+        }
+        if (!difficulty) difficulty = Number(ws.difficulty ?? 0) || 0;
+        if (!connections) connections = Number(ws.connections ?? 0) || 0;
+        if (networkHashrateMh <= 0) {
+          const directMh = Number(ws.networkHashrateMh ?? 0);
+          const rawHs = Number(ws.networkHashrateHs ?? ws.networkHashrate ?? 0);
+          if (directMh > 0) {
+            networkHashrateMh = directMh;
+          } else if (rawHs > 0) {
+            networkHashrateMh = rawHs > 10_000 ? rawHs / 1_000_000 : rawHs;
+          }
+        }
+        const rawReward = Number(ws.blockReward ?? 0);
+        if (rawReward > 0) blockRewardSlnt = rawReward;
+        if (blockHeight > 0 || difficulty > 0 || networkHashrateMh > 0) {
+          isLive = true;
+        }
+      } catch {
+        // Ignore parse error
+      }
+    }
+  }
+
+  // Tier 3 fallback & live pool miner/worker enrichment: pool.sealnetchain.tech/api/stats
+  if (statsRes?.ok) {
+    try {
+      const st = JSON.parse(statsRes.body) as Record<string, unknown>;
+      isLive = true;
+      if (!blockHeight) {
+        blockHeight =
+          Number(st.blockHeight ?? st.height ?? st.blocks ?? 0) || 0;
+      }
+      if (!difficulty) difficulty = Number(st.difficulty ?? 0) || 0;
+      if (!connections) connections = Number(st.connections ?? 0) || 0;
+      const rawNet = Number(
+        st.networkHashrateMh ?? st.networkHashrate ?? 0
+      );
+      const rawPool = Number(st.poolHashrate ?? st.hashrate ?? 0);
+      if (networkHashrateMh <= 0 && rawNet > 0) {
+        networkHashrateMh =
+          st.networkHashrateMh !== undefined
+            ? rawNet
+            : rawNet > 10_000
+              ? rawNet / 1_000_000
+              : rawNet;
+      }
+      poolHashrateMh = rawPool > 10_000 ? rawPool / 1_000_000 : rawPool;
+      activeMiners = Number(st.miners ?? 0) || 0;
+      activeWorkers = Number(st.workers ?? 0) || 0;
     } catch {
       // Ignore parse error
     }
@@ -213,35 +385,26 @@ export async function fetchLiveNetworkOverview(
   if (explorerStatsRes?.ok) {
     try {
       const es = JSON.parse(explorerStatsRes.body) as Record<string, unknown>;
-      if (!blockHeight) blockHeight = Number(es.height ?? es.blocks ?? 0) || 0;
+      if (!blockHeight) {
+        blockHeight =
+          Number(es.blockHeight ?? es.height ?? es.blocks ?? 0) || 0;
+      }
       if (!difficulty) difficulty = Number(es.difficulty ?? 0) || 0;
-      const rawExpNet = Number(es.networkHashrate ?? es.networkhashps ?? 0);
-      if (rawExpNet > 0) {
+      if (!connections) connections = Number(es.connections ?? 0) || 0;
+      const rawExpNet = Number(
+        es.networkHashrateMh ?? es.networkHashrate ?? es.networkhashps ?? 0
+      );
+      if (networkHashrateMh <= 0 && rawExpNet > 0) {
         networkHashrateMh =
-          rawExpNet > 10_000 ? rawExpNet / 1_000_000 : rawExpNet;
+          es.networkHashrateMh !== undefined
+            ? rawExpNet
+            : rawExpNet > 10_000
+              ? rawExpNet / 1_000_000
+              : rawExpNet;
       }
       if (blockHeight > 0 || difficulty > 0 || networkHashrateMh > 0) {
         isLive = true;
       }
-    } catch {
-      // Ignore parse error
-    }
-  }
-
-  if (statsRes?.ok) {
-    try {
-      const st = JSON.parse(statsRes.body) as Record<string, unknown>;
-      isLive = true;
-      if (!blockHeight) blockHeight = Number(st.height ?? 0) || 0;
-      if (!difficulty) difficulty = Number(st.difficulty ?? 0) || 0;
-      const rawNet = Number(st.networkHashrate ?? 0);
-      const rawPool = Number(st.poolHashrate ?? st.hashrate ?? 0);
-      if (networkHashrateMh <= 0 && rawNet > 0) {
-        networkHashrateMh = rawNet > 10_000 ? rawNet / 1_000_000 : rawNet;
-      }
-      poolHashrateMh = rawPool > 10_000 ? rawPool / 1_000_000 : rawPool;
-      activeMiners = Number(st.miners ?? 0) || 0;
-      activeWorkers = Number(st.workers ?? 0) || 0;
     } catch {
       // Ignore parse error
     }
@@ -259,7 +422,9 @@ export async function fetchLiveNetworkOverview(
     poolHashrateMh,
     activeMiners,
     activeWorkers,
-    blockRewardSlnt: 5,
+    blockRewardSlnt,
+    connections: connections > 0 ? connections : undefined,
+    latestBlocks: latestBlocks.length > 0 ? latestBlocks : undefined,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -303,19 +468,174 @@ interface CachedTxEntry {
   baseConfirmations: number;
 }
 
+export type TxTypeFilter = "all" | "mining" | "received" | "sent";
+export type TxStatusFilter =
+  | "all"
+  | "confirmed"
+  | "mature"
+  | "immature"
+  | "pending";
+export type TxAssetFilter = "all" | "SLNT" | "SEALGOLD";
+
+export interface TxFilterCriteria {
+  type: TxTypeFilter;
+  status: TxStatusFilter;
+  asset: TxAssetFilter;
+  search: string;
+}
+
+export function filterWalletTransactions(
+  transactions: WalletTxHistoryItem[],
+  criteria: TxFilterCriteria
+): WalletTxHistoryItem[] {
+  const q = criteria.search.trim().toLowerCase();
+  return transactions.filter((tx) => {
+    if (criteria.type === "mining" && tx.kind !== "Mining Reward") {
+      return false;
+    }
+    if (criteria.type === "received" && tx.kind !== "Received") {
+      return false;
+    }
+    if (criteria.type === "sent" && tx.kind !== "Sent") {
+      return false;
+    }
+
+    const conf = tx.confirmations ?? 0;
+    if (criteria.status === "confirmed" && conf <= 0) {
+      return false;
+    }
+    if (criteria.status === "pending" && conf !== 0) {
+      return false;
+    }
+    if (
+      criteria.status === "immature" &&
+      !(tx.kind === "Mining Reward" && conf > 0 && conf < 100)
+    ) {
+      return false;
+    }
+    if (
+      criteria.status === "mature" &&
+      !(conf >= 100 || (tx.kind !== "Mining Reward" && conf > 0))
+    ) {
+      return false;
+    }
+
+    if (criteria.asset === "SLNT" && Math.abs(tx.slntDelta ?? 0) <= 1e-9) {
+      return false;
+    }
+    if (
+      criteria.asset === "SEALGOLD" &&
+      !tx.assetDeltas?.some((a) => a.name.toUpperCase() === "SEALGOLD")
+    ) {
+      return false;
+    }
+
+    if (q && !tx.txid.toLowerCase().includes(q)) {
+      return false;
+    }
+
+    return true;
+  });
+}
+
 const MAX_CACHED_TXS = 2000;
-const TX_BATCH_SIZE = 10;
-const MAX_DISPLAY_TRANSACTIONS = 25;
+const TX_BATCH_SIZE = 3;
+const TX_BATCH_SPACING_MS = 180;
+const MAX_UNCACHED_TXS_PER_CYCLE = 50;
+const MAX_DISPLAY_TRANSACTIONS = 50;
 const confirmedTxCache = new Map<string, CachedTxEntry>();
+
+export function clearConfirmedTxCache(): void {
+  confirmedTxCache.clear();
+}
+
+export function mergeWalletExplorerState(
+  prev: WalletExplorerState | null,
+  next: WalletExplorerState
+): WalletExplorerState | null {
+  if (prev && prev.address !== next.address) {
+    return next.explorerReachable ? { ...next, error: undefined } : null;
+  }
+  if (!next.explorerReachable) {
+    return prev ? { ...prev, error: next.error } : null;
+  }
+
+  let mergedTransactions = next.transactions;
+  if (prev && prev.transactions.length > 0) {
+    const mergedByTxid = new Map<string, WalletTxHistoryItem>();
+    for (const item of prev.transactions) {
+      if (item?.txid) mergedByTxid.set(item.txid, item);
+    }
+    for (const item of next.transactions) {
+      if (item?.txid) mergedByTxid.set(item.txid, item);
+    }
+    mergedTransactions = Array.from(mergedByTxid.values())
+      .sort((a, b) => {
+        if (
+          typeof a.confirmations === "number" &&
+          typeof b.confirmations === "number" &&
+          a.confirmations !== b.confirmations
+        ) {
+          return a.confirmations - b.confirmations;
+        }
+        return (b.time ?? 0) - (a.time ?? 0);
+      })
+      .slice(0, MAX_DISPLAY_TRANSACTIONS);
+  }
+
+  const preservePrevUtxos =
+    Boolean(prev) &&
+    next.transactions.length === 0 &&
+    next.utxos.length === 0 &&
+    next.txCount > 0 &&
+    (prev?.utxos.length ?? 0) > 0;
+
+  return {
+    ...next,
+    transactions: mergedTransactions,
+    utxos: preservePrevUtxos ? prev!.utxos : next.utxos,
+    immatureCoinbaseSlnt: preservePrevUtxos
+      ? prev!.immatureCoinbaseSlnt
+      : next.immatureCoinbaseSlnt,
+    blockHeight: next.blockHeight > 0 ? next.blockHeight : (prev?.blockHeight ?? 0),
+    error: next.error,
+  };
+}
+
+function extractBestBlockHeight(shared?: SharedNetworkSnapshots): number {
+  const candidates = [
+    shared?.overviewRes,
+    shared?.explorerStatsRes,
+    shared?.poolStatsRes,
+    shared?.websiteStatsRes,
+  ];
+  for (const res of candidates) {
+    if (!res?.ok) continue;
+    try {
+      const obj = JSON.parse(res.body) as Record<string, unknown>;
+      const h = Number(obj.height ?? obj.blocks ?? 0) || 0;
+      if (h > 0) return h;
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  return 0;
+}
 
 function computeEffectiveConfirmations(
   entry: CachedTxEntry,
   currentBlockHeight: number
 ): number {
-  const txHeightField =
+  const explicitHeight =
     Number(entry.detail.blockheight ?? entry.detail.height ?? 0) || 0;
-  if (txHeightField > 0 && currentBlockHeight > 0) {
-    return Math.max(0, currentBlockHeight - txHeightField + 1);
+  const inferredHeight =
+    explicitHeight > 0
+      ? explicitHeight
+      : entry.fetchedAtTip > 0 && entry.baseConfirmations > 0
+        ? Math.max(1, entry.fetchedAtTip - entry.baseConfirmations + 1)
+        : 0;
+  if (inferredHeight > 0 && currentBlockHeight >= inferredHeight) {
+    return Math.max(0, currentBlockHeight - inferredHeight + 1);
   }
   if (currentBlockHeight > 0 && entry.fetchedAtTip > 0) {
     return Math.max(
@@ -326,11 +646,310 @@ function computeEffectiveConfirmations(
   return entry.baseConfirmations;
 }
 
-export async function fetchWalletExplorerState(
+export interface WalletAddressSnapshot {
+  explorerReachable: boolean;
+  address: string;
+  balanceSlnt: number;
+  receivedSlnt: number;
+  sentSlnt: number;
+  sealgoldBalance: number;
+  assetBalances: AssetBalanceItem[];
+  txidsNewestFirst: string[];
+  blockHeight: number;
+  lastSyncedAt: string;
+  error?: string;
+}
+
+export function buildWalletExplorerStateFromTxs(params: {
+  address: string;
+  balanceSlnt: number;
+  receivedSlnt: number;
+  sentSlnt: number;
+  sealgoldBalance: number;
+  assetBalances: AssetBalanceItem[];
+  blockHeight: number;
+  txCount: number;
+  txidsNewestFirst: string[];
+  resolvedTxMap: Map<string, CachedTxEntry>;
+  previousTransactions?: WalletTxHistoryItem[];
+}): WalletExplorerState {
+  const {
+    address,
+    balanceSlnt,
+    receivedSlnt,
+    sentSlnt,
+    sealgoldBalance,
+    assetBalances,
+    blockHeight,
+    txCount,
+    txidsNewestFirst,
+    resolvedTxMap,
+    previousTransactions = [],
+  } = params;
+
+  const previousTxMap = new Map<string, WalletTxHistoryItem>();
+  for (const item of previousTransactions) {
+    if (item?.txid) {
+      previousTxMap.set(item.txid, item);
+    }
+  }
+
+  const originalIndexMap = new Map<string, number>();
+  txidsNewestFirst.forEach((id, idx) => {
+    originalIndexMap.set(id, idx);
+  });
+
+  // Pass 1: index all spent outpoints & owned outputs across resolved txs
+  // so vin asset-delta attribution and UTXO spent filtering remain exact.
+  const spentKeys = new Set<string>();
+  const ownedOutputsByKey = new Map<
+    string,
+    { assetName?: string; assetAmount?: number }
+  >();
+
+  for (const txid of txidsNewestFirst) {
+    const entry = resolvedTxMap.get(txid);
+    if (!entry) continue;
+    const detail = entry.detail;
+    for (const vin of detail.vin ?? []) {
+      if (vin.txid !== undefined && vin.vout !== undefined) {
+        spentKeys.add(`${vin.txid}:${vin.vout}`);
+      }
+    }
+    for (const vout of detail.vout ?? []) {
+      const addrs = vout.scriptPubKey?.addresses ?? [];
+      if (addrs.includes(address)) {
+        const outIdx = Number(vout.n ?? 0);
+        ownedOutputsByKey.set(`${txid}:${outIdx}`, {
+          assetName: vout.scriptPubKey?.asset?.name,
+          assetAmount: vout.scriptPubKey?.asset?.amount,
+        });
+      }
+    }
+  }
+
+  const candidateUtxos: ExplorerUtxo[] = [];
+  const rawTransactions: { item: WalletTxHistoryItem; origIdx: number }[] = [];
+
+  // Pass 2: process chronologically (oldest -> newest) for UTXO discovery & deltas
+  for (let idx = txidsNewestFirst.length - 1; idx >= 0; idx--) {
+    const txid = txidsNewestFirst[idx];
+    const origIdx = originalIndexMap.get(txid) ?? idx;
+    const entry = resolvedTxMap.get(txid);
+    if (!entry) {
+      const prevRow = previousTxMap.get(txid);
+      if (prevRow) {
+        const recomputedPrevConf =
+          prevRow.height && prevRow.height > 0 && blockHeight >= prevRow.height
+            ? Math.max(0, blockHeight - prevRow.height + 1)
+            : prevRow.confirmations;
+        rawTransactions.push({
+          item: { ...prevRow, confirmations: recomputedPrevConf },
+          origIdx,
+        });
+      }
+      continue;
+    }
+
+    const detail = entry.detail;
+    const effectiveConfirmations = computeEffectiveConfirmations(
+      entry,
+      blockHeight
+    );
+    const txHeightField =
+      Number(detail.blockheight ?? detail.height ?? 0) || 0;
+    const utxoHeight =
+      txHeightField > 0
+        ? txHeightField
+        : effectiveConfirmations > 0 && blockHeight > 0
+          ? Math.max(1, blockHeight - effectiveConfirmations + 1)
+          : 0;
+
+    let inSlnt = 0;
+    let outSlnt = 0;
+    const assetDeltaMap = new Map<string, number>();
+    const isCoinbase = Boolean(detail.vin?.[0]?.coinbase);
+
+    for (const vin of detail.vin ?? []) {
+      const outKey =
+        vin.txid !== undefined && vin.vout !== undefined
+          ? `${vin.txid}:${vin.vout}`
+          : null;
+      const ownedPrev = outKey ? ownedOutputsByKey.get(outKey) : undefined;
+      const spentByAddress = vin.address === address || ownedPrev !== undefined;
+
+      if (vin.address === address) {
+        inSlnt +=
+          vin.value ??
+          (vin.valueSat ? vin.valueSat / SATOSHIS_PER_COIN : 0);
+      }
+
+      if (spentByAddress) {
+        const directAsset = vin.asset ?? vin.scriptPubKey?.asset;
+        const spentAssetName = directAsset?.name ?? ownedPrev?.assetName;
+        const spentAssetAmt = Number(
+          directAsset?.amount ?? ownedPrev?.assetAmount ?? 0
+        );
+        if (spentAssetName && Number.isFinite(spentAssetAmt) && spentAssetAmt > 0) {
+          assetDeltaMap.set(
+            spentAssetName,
+            (assetDeltaMap.get(spentAssetName) ?? 0) - spentAssetAmt
+          );
+        }
+      }
+    }
+
+    for (const vout of detail.vout ?? []) {
+      const addrs = vout.scriptPubKey?.addresses ?? [];
+      if (addrs.includes(address)) {
+        const val = Number(vout.value ?? 0);
+        outSlnt += val;
+        const assetName = vout.scriptPubKey?.asset?.name;
+        const assetAmount = vout.scriptPubKey?.asset?.amount;
+        if (
+          assetName &&
+          typeof assetAmount === "number" &&
+          Number.isFinite(assetAmount) &&
+          assetAmount > 0
+        ) {
+          assetDeltaMap.set(
+            assetName,
+            (assetDeltaMap.get(assetName) ?? 0) + assetAmount
+          );
+        }
+        candidateUtxos.push({
+          address,
+          txid,
+          outputIndex: Number(vout.n ?? 0),
+          script: vout.scriptPubKey?.hex ?? "",
+          satoshis: Math.round(val * SATOSHIS_PER_COIN),
+          height: utxoHeight,
+          confirmations: effectiveConfirmations,
+          isCoinbase,
+          assetName,
+          amount: assetAmount,
+        });
+      }
+    }
+
+    const assetDeltas = Array.from(assetDeltaMap.entries())
+      .map(([name, delta]) => ({
+        name,
+        delta: Number(delta.toFixed(8)),
+      }))
+      .filter((a) => Math.abs(a.delta) > 1e-9);
+
+    const slntDelta = Number((outSlnt - inSlnt).toFixed(8));
+    const primaryAssetDelta = assetDeltas[0]?.delta;
+    const kind = isCoinbase
+      ? "Mining Reward"
+      : primaryAssetDelta !== undefined && primaryAssetDelta > 0 && slntDelta <= 0
+        ? "Received"
+        : slntDelta >= 0 && (primaryAssetDelta === undefined || primaryAssetDelta >= 0)
+          ? "Received"
+          : "Sent";
+
+    rawTransactions.push({
+      item: {
+        txid,
+        height: utxoHeight || undefined,
+        time: detail.time ?? detail.blocktime ?? 0,
+        confirmations: effectiveConfirmations,
+        slntDelta,
+        assetDeltas: assetDeltas.length > 0 ? assetDeltas : undefined,
+        kind,
+      },
+      origIdx,
+    });
+  }
+
+  // Keep any previous transaction rows when no detail resolved this cycle only if
+  // they belong to txidsNewestFirst (handled above). Now sort newest-first:
+  // confirmations ascending -> time descending -> original txids index ascending.
+  rawTransactions.sort((a, b) => {
+    const confA = a.item.confirmations;
+    const confB = b.item.confirmations;
+    if (
+      typeof confA === "number" &&
+      typeof confB === "number" &&
+      confA !== confB
+    ) {
+      return confA - confB;
+    }
+    const timeA = a.item.time ?? 0;
+    const timeB = b.item.time ?? 0;
+    if (timeA !== timeB) {
+      return timeB - timeA;
+    }
+    return a.origIdx - b.origIdx;
+  });
+
+  const transactions = rawTransactions
+    .slice(0, MAX_DISPLAY_TRANSACTIONS)
+    .map((entry) => entry.item);
+
+  const utxos = candidateUtxos.filter(
+    (u) => !spentKeys.has(`${u.txid}:${u.outputIndex}`)
+  );
+
+  const immatureCoinbaseSlnt = Number(
+    utxos
+      .filter(
+        (u) =>
+          !u.assetName &&
+          u.isCoinbase &&
+          (u.confirmations ?? 0) < 100
+      )
+      .reduce((sum, u) => sum + u.satoshis / SATOSHIS_PER_COIN, 0)
+      .toFixed(8)
+  );
+
+  return {
+    address,
+    balanceSlnt,
+    receivedSlnt,
+    sentSlnt,
+    sealgoldBalance,
+    immatureCoinbaseSlnt: immatureCoinbaseSlnt > 0 ? immatureCoinbaseSlnt : 0,
+    assetBalances,
+    utxos,
+    transactions,
+    txCount,
+    blockHeight,
+    explorerReachable: true,
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
+
+async function smartHttpWithError(
+  url: string,
+  options?: { method?: "GET" | "POST"; body?: string }
+): Promise<{ res: HttpResponseOutput | null; error?: string }> {
+  try {
+    const res = await smartHttp(url, options);
+    return { res };
+  } catch (err) {
+    return {
+      res: null,
+      error:
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "Network request failed",
+    };
+  }
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
+export async function fetchWalletAddressSnapshot(
   address: string,
   config: SealNetAppConfig,
   shared?: SharedNetworkSnapshots
-): Promise<WalletExplorerState> {
+): Promise<WalletAddressSnapshot> {
   const searchUrl = buildUrl(
     config.endpoints.explorerBaseUrl,
     "/api/search/{address}",
@@ -343,15 +962,32 @@ export async function fetchWalletExplorerState(
   );
 
   try {
-    const [searchRes, overviewRes] = await Promise.all([
-      smartHttp(searchUrl).catch(() => null),
-      shared
-        ? Promise.resolve(shared.overviewRes)
-        : smartHttp(overviewUrl).catch(() => null),
-    ]);
+    const overviewPromise = shared
+      ? Promise.resolve(shared.overviewRes)
+      : Promise.race<HttpResponseOutput | null>([
+          smartHttp(overviewUrl).catch(() => null),
+          waitMs(3500).then(() => null),
+        ]);
 
-    let blockHeight = 0;
-    if (overviewRes?.ok) {
+    const fetchSearchWithRetry = async () => {
+      const first = await smartHttpWithError(searchUrl);
+      if (first.res?.ok) return first;
+      // Retry once after a short backoff if explorer timed out, errored, or hit 5xx/429
+      if (!first.res || first.res.status >= 500 || first.res.status === 429) {
+        await waitMs(550);
+        return smartHttpWithError(searchUrl);
+      }
+      return first;
+    };
+
+    const [searchAttempt, overviewRes] = await Promise.all([
+      fetchSearchWithRetry(),
+      overviewPromise,
+    ]);
+    const searchRes = searchAttempt.res;
+
+    let blockHeight = extractBestBlockHeight(shared);
+    if (!blockHeight && overviewRes?.ok) {
       try {
         const ov = JSON.parse(overviewRes.body) as Record<string, unknown>;
         blockHeight = Number(ov.height ?? ov.blocks ?? 0) || 0;
@@ -360,7 +996,6 @@ export async function fetchWalletExplorerState(
       }
     }
 
-    // Query live explorer /api/search/:address directly (avoids 404 on /api/v1/address/:address)
     if (searchRes?.ok) {
       const parsed = JSON.parse(searchRes.body) as {
         type?: string;
@@ -388,292 +1023,222 @@ export async function fetchWalletExplorerState(
           a.name.toUpperCase() === config.network.secondaryAsset.toUpperCase()
       );
 
-      const txids = Array.isArray(addrData?.txids) ? addrData.txids : [];
-      // Scan ALL unique transactions (newest first) for complete UTXO discovery,
-      // using an in-memory confirmed-tx cache to keep 15s polling fast.
+      // /api/search/:address returns txids already ordered newest-first.
+      const rawTxids = Array.isArray(addrData?.txids) ? addrData.txids : [];
       const seenTxIds = new Set<string>();
-      const allTxIdsNewestFirst: string[] = [];
-      for (let idx = txids.length - 1; idx >= 0; idx--) {
-        const id = txids[idx];
+      const txidsNewestFirst: string[] = [];
+      for (const id of rawTxids) {
         if (typeof id === "string" && id && !seenTxIds.has(id)) {
           seenTxIds.add(id);
-          allTxIdsNewestFirst.push(id);
+          txidsNewestFirst.push(id);
         }
       }
-
-      const resolvedTxMap = new Map<string, CachedTxEntry>();
-      const uncachedTxIds: string[] = [];
-      for (const txid of allTxIdsNewestFirst) {
-        const cached = confirmedTxCache.get(txid);
-        if (cached) {
-          resolvedTxMap.set(txid, cached);
-        } else {
-          uncachedTxIds.push(txid);
-        }
-      }
-
-      for (let start = 0; start < uncachedTxIds.length; start += TX_BATCH_SIZE) {
-        const batch = uncachedTxIds.slice(start, start + TX_BATCH_SIZE);
-        const batchResults = await Promise.all(
-          batch.map(async (txid) => {
-            const txUrl = buildUrl(
-              config.endpoints.explorerBaseUrl,
-              "/api/search/{txid}",
-              { txid }
-            );
-            const r = await smartHttp(txUrl).catch(() => null);
-            if (!r?.ok) return null;
-            try {
-              const payload = JSON.parse(r.body) as SearchTxPayload;
-              return payload.data ?? null;
-            } catch {
-              return null;
-            }
-          })
-        );
-
-        for (let j = 0; j < batch.length; j++) {
-          const txid = batch[j];
-          const detail = batchResults[j];
-          if (!detail) continue;
-          const baseConfirmations = Math.max(0, Number(detail.confirmations ?? 0) || 0);
-          const entry: CachedTxEntry = {
-            detail,
-            fetchedAtTip: blockHeight,
-            baseConfirmations,
-          };
-          resolvedTxMap.set(txid, entry);
-
-          const hasHeightAnchor =
-            (Number(detail.blockheight ?? detail.height ?? 0) || 0) > 0 ||
-            blockHeight > 0;
-          if (baseConfirmations >= 6 && (hasHeightAnchor || baseConfirmations >= 100)) {
-            if (confirmedTxCache.size >= MAX_CACHED_TXS) {
-              const oldestKey = confirmedTxCache.keys().next().value;
-              if (oldestKey) confirmedTxCache.delete(oldestKey);
-            }
-            confirmedTxCache.set(txid, entry);
-          }
-        }
-      }
-
-      // First pass across all txs: collect spent outpoints & owned outputs for vin asset delta attribution
-      const spentKeys = new Set<string>();
-      const ownedOutputsByKey = new Map<
-        string,
-        { assetName?: string; assetAmount?: number }
-      >();
-
-      for (const txid of allTxIdsNewestFirst) {
-        const entry = resolvedTxMap.get(txid);
-        if (!entry) continue;
-        const detail = entry.detail;
-        for (const vin of detail.vin ?? []) {
-          if (vin.txid !== undefined && vin.vout !== undefined) {
-            spentKeys.add(`${vin.txid}:${vin.vout}`);
-          }
-        }
-        for (const vout of detail.vout ?? []) {
-          const addrs = vout.scriptPubKey?.addresses ?? [];
-          if (addrs.includes(address)) {
-            const outIdx = Number(vout.n ?? 0);
-            ownedOutputsByKey.set(`${txid}:${outIdx}`, {
-              assetName: vout.scriptPubKey?.asset?.name,
-              assetAmount: vout.scriptPubKey?.asset?.amount,
-            });
-          }
-        }
-      }
-
-      const candidateUtxos: ExplorerUtxo[] = [];
-      const transactions: WalletTxHistoryItem[] = [];
-
-      for (const txid of allTxIdsNewestFirst) {
-        const entry = resolvedTxMap.get(txid);
-        if (!entry) {
-          if (transactions.length < MAX_DISPLAY_TRANSACTIONS) {
-            transactions.push({ txid, kind: "Transaction" });
-          }
-          continue;
-        }
-        const detail = entry.detail;
-        const effectiveConfirmations = computeEffectiveConfirmations(
-          entry,
-          blockHeight
-        );
-        const txHeightField =
-          Number(detail.blockheight ?? detail.height ?? 0) || 0;
-        const utxoHeight =
-          txHeightField > 0
-            ? txHeightField
-            : effectiveConfirmations > 0 && blockHeight > 0
-              ? Math.max(1, blockHeight - effectiveConfirmations + 1)
-              : 0;
-
-        let inSlnt = 0;
-        let outSlnt = 0;
-        const assetDeltaMap = new Map<string, number>();
-        const isCoinbase = Boolean(detail.vin?.[0]?.coinbase);
-
-        for (const vin of detail.vin ?? []) {
-          const outKey =
-            vin.txid !== undefined && vin.vout !== undefined
-              ? `${vin.txid}:${vin.vout}`
-              : null;
-          const ownedPrev = outKey ? ownedOutputsByKey.get(outKey) : undefined;
-          const spentByAddress = vin.address === address || ownedPrev !== undefined;
-
-          if (vin.address === address) {
-            inSlnt +=
-              vin.value ??
-              (vin.valueSat ? vin.valueSat / SATOSHIS_PER_COIN : 0);
-          }
-
-          if (spentByAddress) {
-            const directAsset = vin.asset ?? vin.scriptPubKey?.asset;
-            const spentAssetName = directAsset?.name ?? ownedPrev?.assetName;
-            const spentAssetAmt = Number(
-              directAsset?.amount ?? ownedPrev?.assetAmount ?? 0
-            );
-            if (spentAssetName && Number.isFinite(spentAssetAmt) && spentAssetAmt > 0) {
-              assetDeltaMap.set(
-                spentAssetName,
-                (assetDeltaMap.get(spentAssetName) ?? 0) - spentAssetAmt
-              );
-            }
-          }
-        }
-
-        for (const vout of detail.vout ?? []) {
-          const addrs = vout.scriptPubKey?.addresses ?? [];
-          if (addrs.includes(address)) {
-            const val = Number(vout.value ?? 0);
-            outSlnt += val;
-            const assetName = vout.scriptPubKey?.asset?.name;
-            const assetAmount = vout.scriptPubKey?.asset?.amount;
-            if (
-              assetName &&
-              typeof assetAmount === "number" &&
-              Number.isFinite(assetAmount) &&
-              assetAmount > 0
-            ) {
-              assetDeltaMap.set(
-                assetName,
-                (assetDeltaMap.get(assetName) ?? 0) + assetAmount
-              );
-            }
-            candidateUtxos.push({
-              address,
-              txid,
-              outputIndex: Number(vout.n ?? 0),
-              script: vout.scriptPubKey?.hex ?? "",
-              satoshis: Math.round(val * SATOSHIS_PER_COIN),
-              height: utxoHeight,
-              confirmations: effectiveConfirmations,
-              isCoinbase,
-              assetName,
-              amount: assetAmount,
-            });
-          }
-        }
-
-        const assetDeltas = Array.from(assetDeltaMap.entries())
-          .map(([name, delta]) => ({
-            name,
-            delta: Number(delta.toFixed(8)),
-          }))
-          .filter((a) => Math.abs(a.delta) > 1e-9);
-
-        if (transactions.length < MAX_DISPLAY_TRANSACTIONS) {
-          const slntDelta = Number((outSlnt - inSlnt).toFixed(8));
-          const primaryAssetDelta = assetDeltas[0]?.delta;
-          const kind = isCoinbase
-            ? "Mining Reward"
-            : primaryAssetDelta !== undefined && primaryAssetDelta > 0 && slntDelta <= 0
-              ? "Received"
-              : slntDelta >= 0 && (primaryAssetDelta === undefined || primaryAssetDelta >= 0)
-                ? "Received"
-                : "Sent";
-
-          transactions.push({
-            txid,
-            height: utxoHeight || undefined,
-            time: detail.time ?? detail.blocktime ?? 0,
-            confirmations: effectiveConfirmations,
-            slntDelta,
-            assetDeltas: assetDeltas.length > 0 ? assetDeltas : undefined,
-            kind,
-          });
-        }
-      }
-
-      const utxos = candidateUtxos.filter(
-        (u) => !spentKeys.has(`${u.txid}:${u.outputIndex}`)
-      );
-
-      const immatureCoinbaseSlnt = Number(
-        utxos
-          .filter(
-            (u) =>
-              !u.assetName &&
-              u.isCoinbase &&
-              (u.confirmations ?? 0) < 100
-          )
-          .reduce((sum, u) => sum + u.satoshis / SATOSHIS_PER_COIN, 0)
-          .toFixed(8)
-      );
 
       return {
+        explorerReachable: true,
         address,
         balanceSlnt,
         receivedSlnt,
         sentSlnt,
         sealgoldBalance: Number(sealgoldEntry?.balance ?? 0),
-        immatureCoinbaseSlnt: immatureCoinbaseSlnt > 0 ? immatureCoinbaseSlnt : 0,
         assetBalances,
-        utxos,
-        transactions,
-        txCount: txids.length,
+        txidsNewestFirst,
         blockHeight,
-        explorerReachable: true,
         lastSyncedAt: new Date().toISOString(),
       };
     }
 
-    // Only treat as reachable if an address endpoint actually succeeded;
-    // otherwise signal failure so caller preserves last-known-good balances.
     return {
+      explorerReachable: false,
       address,
       balanceSlnt: 0,
       receivedSlnt: 0,
       sentSlnt: 0,
       sealgoldBalance: 0,
       assetBalances: [],
-      utxos: [],
-      transactions: [],
-      txCount: 0,
+      txidsNewestFirst: [],
       blockHeight,
-      explorerReachable: false,
       lastSyncedAt: new Date().toISOString(),
-      error: "Address endpoint temporarily unavailable",
+      error: searchRes
+        ? `Explorer returned HTTP ${searchRes.status}`
+        : searchAttempt.error || "Address endpoint temporarily unavailable",
     };
   } catch (err) {
     return {
+      explorerReachable: false,
       address,
       balanceSlnt: 0,
       receivedSlnt: 0,
       sentSlnt: 0,
       sealgoldBalance: 0,
       assetBalances: [],
-      utxos: [],
-      transactions: [],
-      txCount: 0,
+      txidsNewestFirst: [],
       blockHeight: 0,
-      explorerReachable: false,
       lastSyncedAt: new Date().toISOString(),
       error: err instanceof Error ? err.message : "Unable to sync right now",
     };
   }
+}
+
+export async function hydrateWalletTransactions(
+  snapshot: WalletAddressSnapshot,
+  config: SealNetAppConfig,
+  previousState?: WalletExplorerState | null,
+  onProgress?: (progress: TxHydrationProgress) => void
+): Promise<WalletExplorerState> {
+  if (!snapshot.explorerReachable) {
+    return {
+      address: snapshot.address,
+      balanceSlnt: 0,
+      receivedSlnt: 0,
+      sentSlnt: 0,
+      sealgoldBalance: 0,
+      assetBalances: [],
+      utxos: [],
+      transactions: [],
+      txCount: 0,
+      blockHeight: snapshot.blockHeight,
+      explorerReachable: false,
+      lastSyncedAt: snapshot.lastSyncedAt,
+      error: snapshot.error ?? "Explorer unavailable",
+    };
+  }
+
+  const effectiveTip =
+    snapshot.blockHeight > 0
+      ? snapshot.blockHeight
+      : previousState?.address === snapshot.address
+        ? previousState.blockHeight
+        : 0;
+
+  const resolvedTxMap = new Map<string, CachedTxEntry>();
+  const uncachedTxIds: string[] = [];
+  for (const txid of snapshot.txidsNewestFirst) {
+    const cached = confirmedTxCache.get(txid);
+    if (cached) {
+      resolvedTxMap.set(txid, cached);
+    } else {
+      uncachedTxIds.push(txid);
+    }
+  }
+
+  const uncachedToFetch = uncachedTxIds.slice(0, MAX_UNCACHED_TXS_PER_CYCLE);
+  const totalTxs = Math.min(
+    snapshot.txidsNewestFirst.length,
+    resolvedTxMap.size + uncachedToFetch.length
+  );
+  let completedTxs = resolvedTxMap.size;
+  if (totalTxs > 0) {
+    onProgress?.({ completed: completedTxs, total: totalTxs });
+  }
+
+  const fetchTxBatchPass = async (
+    idsToFetch: string[],
+    advanceProgress: boolean
+  ): Promise<string[]> => {
+    const failedIds: string[] = [];
+    for (let start = 0; start < idsToFetch.length; start += TX_BATCH_SIZE) {
+      if (start > 0) {
+        await waitMs(TX_BATCH_SPACING_MS);
+      }
+      const batch = idsToFetch.slice(start, start + TX_BATCH_SIZE);
+      const batchResults = await Promise.all(
+        batch.map(async (txid) => {
+          const txUrl = buildUrl(
+            config.endpoints.explorerBaseUrl,
+            "/api/search/{txid}",
+            { txid }
+          );
+          try {
+            const r = await smartHttp(txUrl).catch(() => null);
+            if (!r?.ok) return null;
+            const payload = JSON.parse(r.body) as SearchTxPayload;
+            return payload.data ?? null;
+          } catch {
+            return null;
+          } finally {
+            if (advanceProgress && totalTxs > 0) {
+              completedTxs = Math.min(totalTxs, completedTxs + 1);
+              onProgress?.({ completed: completedTxs, total: totalTxs });
+            }
+          }
+        })
+      );
+
+      for (let j = 0; j < batch.length; j++) {
+        const txid = batch[j];
+        const detail = batchResults[j];
+        if (!detail) {
+          failedIds.push(txid);
+          continue;
+        }
+        const baseConfirmations = Math.max(0, Number(detail.confirmations ?? 0) || 0);
+        const entry: CachedTxEntry = {
+          detail,
+          fetchedAtTip: effectiveTip,
+          baseConfirmations,
+        };
+        resolvedTxMap.set(txid, entry);
+
+        const hasHeightAnchor =
+          (Number(detail.blockheight ?? detail.height ?? 0) || 0) > 0 ||
+          effectiveTip > 0;
+        if (baseConfirmations >= 1 && (hasHeightAnchor || baseConfirmations >= 100)) {
+          if (confirmedTxCache.size >= MAX_CACHED_TXS) {
+            const oldestKey = confirmedTxCache.keys().next().value;
+            if (oldestKey) confirmedTxCache.delete(oldestKey);
+          }
+          confirmedTxCache.set(txid, entry);
+        }
+      }
+    }
+    return failedIds;
+  };
+
+  const failedFirstPass = await fetchTxBatchPass(uncachedToFetch, true);
+  if (failedFirstPass.length > 0 && failedFirstPass.length <= 12) {
+    await waitMs(350);
+    await fetchTxBatchPass(failedFirstPass, false);
+  }
+
+  const prevTxs =
+    previousState?.address === snapshot.address
+      ? previousState.transactions
+      : [];
+
+  const hydrated = buildWalletExplorerStateFromTxs({
+    address: snapshot.address,
+    balanceSlnt: snapshot.balanceSlnt,
+    receivedSlnt: snapshot.receivedSlnt,
+    sentSlnt: snapshot.sentSlnt,
+    sealgoldBalance: snapshot.sealgoldBalance,
+    assetBalances: snapshot.assetBalances,
+    blockHeight: effectiveTip,
+    txCount: snapshot.txidsNewestFirst.length,
+    txidsNewestFirst: snapshot.txidsNewestFirst,
+    resolvedTxMap,
+    previousTransactions: prevTxs,
+  });
+
+  if (snapshot.txidsNewestFirst.length > 0 && hydrated.transactions.length === 0) {
+    return {
+      ...hydrated,
+      error: "Could not load recent transaction details — Retry",
+    };
+  }
+
+  return hydrated;
+}
+
+export async function fetchWalletExplorerState(
+  address: string,
+  config: SealNetAppConfig,
+  shared?: SharedNetworkSnapshots,
+  previousState?: WalletExplorerState | null,
+  onProgress?: (progress: TxHydrationProgress) => void
+): Promise<WalletExplorerState> {
+  const snapshot = await fetchWalletAddressSnapshot(address, config, shared);
+  return hydrateWalletTransactions(snapshot, config, previousState, onProgress);
 }
 
 export async function broadcastSignedTransaction(
@@ -832,6 +1397,9 @@ export async function fetchPoolTrackerState(
       } catch {
         // Ignore malformed miner JSON
       }
+    } else if (poolReachable && minerRes?.status === 404) {
+      // Address has not submitted pool shares yet — valid empty miner state while pool is online
+      minerReachable = true;
     }
 
     if (networkHashrateMh <= 0 && networkDifficulty > 0) {

@@ -214,7 +214,7 @@ export function SettingsDrawer({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full max-w-lg flex-col border-l border-[#D4AF37]/25 bg-[#0A1F17] text-[#F8FAFC] shadow-2xl"
+        className="flex h-full w-full max-w-2xl flex-col border-l border-[#D4AF37]/25 bg-[#0A1F17] text-[#F8FAFC] shadow-2xl"
       >
         {/* Drawer Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">

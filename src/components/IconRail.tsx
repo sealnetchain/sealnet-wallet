@@ -1,13 +1,41 @@
+import type { ComponentType } from "react";
 import {
   ArrowLeftRight,
   History,
-  LayoutDashboard,
   Lock,
   Settings,
   Share2,
 } from "lucide-react";
 
 export type NavView = "dashboard" | "transfer" | "activity";
+
+function MiningDashboardIcon({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      {/* Pickaxe handle & curved blade */}
+      <path d="M6.2 10.6 12.4 4.4" />
+      <path d="M11.6 3.5 13.7 5.6" />
+      <path d="M8.5 2.6c3.8.5 6.8 3.5 7.9 8.4" />
+      {/* Folder / vault container (bottom-left) */}
+      <path d="M2.8 14.2c0-.9.7-1.6 1.6-1.6h2.7l1.3 1.2h3.1c.6 0 1 .4 1 1v4.7c0 .8-.7 1.5-1.5 1.5H4.4c-.9 0-1.6-.7-1.6-1.6v-5.2Z" />
+      {/* Stacked ledger / node cylinder (bottom-right) */}
+      <ellipse cx="16.8" cy="12.9" rx="4.4" ry="1.7" />
+      <path d="M12.4 12.9v6.4c0 .9 2 1.7 4.4 1.7s4.4-.8 4.4-1.7v-6.4" />
+      <path d="M12.4 16.1c0 .9 2 1.7 4.4 1.7s4.4-.8 4.4-1.7" />
+      <circle cx="17.8" cy="14.9" r="0.55" fill="currentColor" stroke="none" />
+      <circle cx="19.5" cy="14.6" r="0.55" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
 
 interface IconRailProps {
   activeView: NavView;
@@ -33,12 +61,12 @@ export function IconRail({
   const navItems: {
     id: NavView;
     label: string;
-    icon: typeof LayoutDashboard;
+    icon: ComponentType<{ className?: string }>;
   }[] = [
     {
       id: "dashboard",
       label: "Dashboard (Mine & Wallet)",
-      icon: LayoutDashboard,
+      icon: MiningDashboardIcon,
     },
     { id: "transfer", label: "Send / Receive", icon: ArrowLeftRight },
     { id: "activity", label: "Transactions & Explorer", icon: History },

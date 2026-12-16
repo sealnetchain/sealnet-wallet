@@ -9,6 +9,7 @@ import { IconRail, type NavView } from "./components/IconRail";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { ShareSealNetModal } from "./components/ShareSealNetModal";
 import { UpdateModal } from "./components/UpdateModal";
+import { WalletLockOverlay } from "./components/WalletLockOverlay";
 import { WalletTab, type ActiveWalletSession } from "./components/WalletTab";
 import {
   checkForAppUpdate,
@@ -33,12 +34,18 @@ import {
   type EncryptedVault,
 } from "./lib/crypto-vault";
 import {
+  countUncachedWalletTxIds,
+  fetchFastWebsiteNetworkOverview,
   fetchLiveNetworkOverview,
   fetchPoolTrackerState,
   fetchSharedNetworkSnapshots,
-  fetchWalletExplorerState,
+  fetchWalletAddressSnapshot,
+  hydrateWalletTransactions,
+  mergeWalletExplorerState,
   type LiveNetworkOverview,
   type PoolTrackerState,
+  type TxHydrationProgress,
+  type WalletAddressSnapshot,
   type WalletExplorerState,
 } from "./lib/explorer-api";
 import {
@@ -101,14 +108,23 @@ export function App() {
 
   const [storedVault, setStoredVault] = useState<EncryptedVault | null>(null);
   const [vaultLoaded, setVaultLoaded] = useState(false);
+  const [vaultCheckComplete, setVaultCheckComplete] = useState(false);
   const [activeWallet, setActiveWallet] = useState<ActiveWalletSession | null>(
     null
   );
   const [explorerState, setExplorerState] =
     useState<WalletExplorerState | null>(null);
+  const [explorerSyncError, setExplorerSyncError] = useState<string | null>(
+    null
+  );
+  const [hydratingExplorer, setHydratingExplorer] = useState(false);
+  const [txHydrationProgress, setTxHydrationProgress] =
+    useState<TxHydrationProgress | null>(null);
   const [networkOverview, setNetworkOverview] =
     useState<LiveNetworkOverview | null>(null);
   const [poolState, setPoolState] = useState<PoolTrackerState | null>(null);
+  const [poolReachable, setPoolReachable] = useState(true);
+  const [explorerReachable, setExplorerReachable] = useState(true);
 
   const [isNativeRuntime, setIsNativeRuntime] = useState(() => isTauri());
   const [rawGpus, setRawGpus] = useState<GpuDevice[]>([]);
@@ -169,6 +185,17 @@ export function App() {
   const latestHashrateRef = useRef(0);
   const lastValidDailySlntRef = useRef(0);
   latestHashrateRef.current = minerStatus.hashrateMh;
+  const networkOverviewRef = useRef<LiveNetworkOverview | null>(networkOverview);
+  networkOverviewRef.current = networkOverview;
+  const explorerStateRef = useRef<WalletExplorerState | null>(explorerState);
+  explorerStateRef.current = explorerState;
+  const isMountedRef = useRef(true);
+  const txHydrationInFlightRef = useRef(false);
+  const telemetryInFlightRef = useRef(false);
+  const txHydrationSeqRef = useRef(0);
+  const pendingHydrationSnapshotRef = useRef<WalletAddressSnapshot | null>(
+    null
+  );
   const [walletManuallyLocked, setWalletManuallyLocked] = useState(false);
 
   const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
@@ -222,7 +249,10 @@ export function App() {
           }
         }
       } finally {
-        if (active) setVaultLoaded(true);
+        if (active) {
+          setVaultLoaded(true);
+          setVaultCheckComplete(true);
+        }
       }
     })();
     return () => {
@@ -325,6 +355,8 @@ export function App() {
   useEffect(() => {
     const id = window.setInterval(async () => {
       if (isNativeRuntime) {
+        if (telemetryInFlightRef.current) return;
+        telemetryInFlightRef.current = true;
         try {
           const { gpus, miner } = await pollNativeTelemetry();
           setRawGpus(gpus);
@@ -336,6 +368,8 @@ export function App() {
           }
         } catch {
           // Ignore transient poll error
+        } finally {
+          telemetryInFlightRef.current = false;
         }
       } else {
         const speedMultiplier =
@@ -830,15 +864,197 @@ export function App() {
     stopMiningCleanly,
   ]);
 
-  // Live Network + Pool + Wallet Explorer Sync
+  const hydrateSnapshotInBackground = useCallback(
+    async (snapshot: WalletAddressSnapshot) => {
+      if (!snapshot.explorerReachable) return;
+      if (txHydrationInFlightRef.current) {
+        pendingHydrationSnapshotRef.current = snapshot;
+        return;
+      }
+
+      const hasUncachedTxs =
+        countUncachedWalletTxIds(snapshot.txidsNewestFirst) > 0;
+      txHydrationInFlightRef.current = true;
+      if (hasUncachedTxs) {
+        setHydratingExplorer(true);
+        if (snapshot.txidsNewestFirst.length > 0) {
+          setTxHydrationProgress({
+            completed:
+              snapshot.txidsNewestFirst.length -
+              countUncachedWalletTxIds(snapshot.txidsNewestFirst),
+            total: snapshot.txidsNewestFirst.length,
+          });
+        }
+      }
+      let nextSnapshot: WalletAddressSnapshot | null = snapshot;
+      try {
+        while (nextSnapshot) {
+          const current = nextSnapshot;
+          pendingHydrationSnapshotRef.current = null;
+          const seqAtStart = txHydrationSeqRef.current;
+          const uncachedCount = countUncachedWalletTxIds(
+            current.txidsNewestFirst
+          );
+          const batchHasUncached = uncachedCount > 0;
+          if (batchHasUncached) {
+            setHydratingExplorer(true);
+          }
+          const hydrated = await hydrateWalletTransactions(
+            current,
+            config,
+            explorerStateRef.current,
+            batchHasUncached
+              ? (prog) => {
+                  if (seqAtStart === txHydrationSeqRef.current) {
+                    setTxHydrationProgress(prog);
+                  }
+                }
+              : undefined
+          );
+          if (seqAtStart === txHydrationSeqRef.current && hydrated.explorerReachable) {
+            setExplorerState((prev) => mergeWalletExplorerState(prev, hydrated));
+            if (hydrated.error) {
+              setExplorerSyncError(hydrated.error);
+            } else {
+              setExplorerSyncError(null);
+            }
+          }
+          nextSnapshot = pendingHydrationSnapshotRef.current;
+        }
+      } finally {
+        txHydrationInFlightRef.current = false;
+        setHydratingExplorer(false);
+        setTxHydrationProgress(null);
+      }
+    },
+    [config]
+  );
+
+  const refreshWalletExplorerNow = useCallback(async () => {
+    if (!isValidSealNetAddress(payoutAddress)) return;
+    const seqAtStart = txHydrationSeqRef.current;
+    setHydratingExplorer(true);
+    try {
+      const addrSnapshot = await fetchWalletAddressSnapshot(
+        payoutAddress,
+        config
+      );
+      if (seqAtStart !== txHydrationSeqRef.current) return;
+
+      if (!addrSnapshot.explorerReachable) {
+        setExplorerSyncError(
+          addrSnapshot.error || "Unable to reach SealNet Explorer"
+        );
+        setExplorerReachable(false);
+        setExplorerState((prev) =>
+          prev && prev.address === addrSnapshot.address
+            ? { ...prev, error: addrSnapshot.error }
+            : prev
+        );
+        return;
+      }
+
+      const resolvedBlockHeight =
+        addrSnapshot.blockHeight > 0
+          ? addrSnapshot.blockHeight
+          : (networkOverviewRef.current?.blockHeight ?? 0);
+
+      setExplorerSyncError(null);
+      setExplorerReachable(true);
+      setConsecutiveSyncFailures(0);
+
+      setExplorerState((prev) => {
+        if (prev && prev.address === addrSnapshot.address) {
+          return {
+            ...prev,
+            balanceSlnt: addrSnapshot.balanceSlnt,
+            receivedSlnt: addrSnapshot.receivedSlnt,
+            sentSlnt: addrSnapshot.sentSlnt,
+            sealgoldBalance: addrSnapshot.sealgoldBalance,
+            assetBalances: addrSnapshot.assetBalances,
+            txCount: addrSnapshot.txidsNewestFirst.length,
+            blockHeight:
+              resolvedBlockHeight > 0 ? resolvedBlockHeight : prev.blockHeight,
+            explorerReachable: true,
+            lastSyncedAt: addrSnapshot.lastSyncedAt,
+            error: undefined,
+          };
+        }
+        return {
+          address: addrSnapshot.address,
+          balanceSlnt: addrSnapshot.balanceSlnt,
+          receivedSlnt: addrSnapshot.receivedSlnt,
+          sentSlnt: addrSnapshot.sentSlnt,
+          sealgoldBalance: addrSnapshot.sealgoldBalance,
+          immatureCoinbaseSlnt: 0,
+          assetBalances: addrSnapshot.assetBalances,
+          utxos: [],
+          transactions: [],
+          txCount: addrSnapshot.txidsNewestFirst.length,
+          blockHeight: resolvedBlockHeight,
+          explorerReachable: true,
+          lastSyncedAt: addrSnapshot.lastSyncedAt,
+        };
+      });
+
+      if (addrSnapshot.txidsNewestFirst.length > 0) {
+        const uncached = countUncachedWalletTxIds(
+          addrSnapshot.txidsNewestFirst
+        );
+        setTxHydrationProgress({
+          completed: addrSnapshot.txidsNewestFirst.length - uncached,
+          total: addrSnapshot.txidsNewestFirst.length,
+        });
+      }
+
+      await hydrateSnapshotInBackground({
+        ...addrSnapshot,
+        blockHeight: resolvedBlockHeight,
+      });
+    } catch (err) {
+      setExplorerSyncError(
+        err instanceof Error ? err.message : "Unable to reach SealNet Explorer"
+      );
+      setExplorerReachable(false);
+    } finally {
+      if (!txHydrationInFlightRef.current) {
+        setHydratingExplorer(false);
+        setTxHydrationProgress(null);
+      }
+    }
+  }, [payoutAddress, config, hydrateSnapshotInBackground]);
+
+  // Reset per-address explorer state cleanly when wallet address changes
+  useEffect(() => {
+    txHydrationSeqRef.current += 1;
+    pendingHydrationSnapshotRef.current = null;
+    setExplorerSyncError(null);
+    setTxHydrationProgress(null);
+    setExplorerState((prev) =>
+      prev && prev.address !== payoutAddress ? null : prev
+    );
+  }, [payoutAddress]);
+
+  // Live Network + Pool + Wallet Explorer Sync (non-overlapping recursive poll + decoupled tx hydration)
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    let pollTimerId: number | null = null;
     setConsecutiveSyncFailures(0);
     const syncDeadline = window.setTimeout(() => {
       if (active) setChainReady(true);
     }, 1600);
 
     const syncAll = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
       try {
         if (isTauri() && !splashCompletedRef.current) {
           void emit("sealnet://splash-status", {
@@ -846,8 +1062,33 @@ export function App() {
             progress: 92,
           }).catch(() => undefined);
         }
+
+        // Seed CHAIN TIP immediately from low-latency network-stats (~200ms)
+        // so the right rail never waits on slow /api/overview calls or gets discarded on vault-load re-renders.
+        void fetchFastWebsiteNetworkOverview().then((fastOv) => {
+          if (!isMountedRef.current || !fastOv?.isLive) return;
+          setNetworkOverview((prev) => {
+            if (!prev || prev.blockHeight <= 0) return fastOv;
+            return {
+              ...prev,
+              blockHeight:
+                prev.blockHeight > 0 ? prev.blockHeight : fastOv.blockHeight,
+              difficulty:
+                prev.difficulty > 0 ? prev.difficulty : fastOv.difficulty,
+              networkHashrateMh:
+                prev.networkHashrateMh > 0
+                  ? prev.networkHashrateMh
+                  : fastOv.networkHashrateMh,
+              connections:
+                (prev.connections ?? 0) > 0
+                  ? prev.connections
+                  : fastOv.connections,
+            };
+          });
+        });
+
         const snapshots = await fetchSharedNetworkSnapshots(config);
-        const [ov, pool, walletData] = await Promise.all([
+        const [ov, pool, addrSnapshot] = await Promise.all([
           fetchLiveNetworkOverview(config, snapshots),
           fetchPoolTrackerState(
             isValidSealNetAddress(payoutAddress) ? payoutAddress : "",
@@ -856,10 +1097,11 @@ export function App() {
             snapshots
           ),
           isValidSealNetAddress(payoutAddress)
-            ? fetchWalletExplorerState(payoutAddress, config, snapshots)
+            ? fetchWalletAddressSnapshot(payoutAddress, config, snapshots)
             : Promise.resolve(null),
         ]);
         if (!active) return;
+
         if (ov.isLive) {
           setNetworkOverview((prev) => {
             if (!prev) return ov;
@@ -877,10 +1119,17 @@ export function App() {
                 ov.activeMiners > 0 ? ov.activeMiners : prev.activeMiners,
               activeWorkers:
                 ov.activeWorkers > 0 ? ov.activeWorkers : prev.activeWorkers,
+              connections:
+                (ov.connections ?? 0) > 0 ? ov.connections : prev.connections,
+              latestBlocks:
+                ov.latestBlocks && ov.latestBlocks.length > 0
+                  ? ov.latestBlocks
+                  : prev.latestBlocks,
             };
           });
         }
 
+        setPoolReachable(pool.poolReachable);
         if (pool.poolReachable) {
           setPoolState((prev) => {
             if (!prev) return pool;
@@ -918,28 +1167,75 @@ export function App() {
           });
         }
 
-        if (walletData) {
-          setExplorerState((prev) => {
-            if (!prev || prev.address !== walletData.address) {
-              return walletData;
-            }
-            if (!walletData.explorerReachable) {
-              return prev;
-            }
-            return {
-              ...walletData,
-              blockHeight:
-                walletData.blockHeight > 0
-                  ? walletData.blockHeight
-                  : prev.blockHeight,
-            };
-          });
+        const explorerUp = addrSnapshot
+          ? addrSnapshot.explorerReachable
+          : Boolean(snapshots.overviewRes?.ok) ||
+            Boolean(snapshots.explorerStatsRes?.ok) ||
+            ov.isLive;
+        setExplorerReachable(explorerUp);
+
+        if (addrSnapshot) {
+          if (addrSnapshot.explorerReachable) {
+            const resolvedBlockHeight =
+              addrSnapshot.blockHeight > 0
+                ? addrSnapshot.blockHeight
+                : ov.blockHeight;
+            setExplorerSyncError(null);
+            setExplorerState((prev) => {
+              if (prev && prev.address === addrSnapshot.address) {
+                return {
+                  ...prev,
+                  balanceSlnt: addrSnapshot.balanceSlnt,
+                  receivedSlnt: addrSnapshot.receivedSlnt,
+                  sentSlnt: addrSnapshot.sentSlnt,
+                  sealgoldBalance: addrSnapshot.sealgoldBalance,
+                  assetBalances: addrSnapshot.assetBalances,
+                  txCount: addrSnapshot.txidsNewestFirst.length,
+                  blockHeight:
+                    resolvedBlockHeight > 0
+                      ? resolvedBlockHeight
+                      : prev.blockHeight,
+                  explorerReachable: true,
+                  lastSyncedAt: addrSnapshot.lastSyncedAt,
+                  error: undefined,
+                };
+              }
+              return {
+                address: addrSnapshot.address,
+                balanceSlnt: addrSnapshot.balanceSlnt,
+                receivedSlnt: addrSnapshot.receivedSlnt,
+                sentSlnt: addrSnapshot.sentSlnt,
+                sealgoldBalance: addrSnapshot.sealgoldBalance,
+                immatureCoinbaseSlnt: 0,
+                assetBalances: addrSnapshot.assetBalances,
+                utxos: [],
+                transactions: [],
+                txCount: addrSnapshot.txidsNewestFirst.length,
+                blockHeight: resolvedBlockHeight,
+                explorerReachable: true,
+                lastSyncedAt: addrSnapshot.lastSyncedAt,
+              };
+            });
+            void hydrateSnapshotInBackground({
+              ...addrSnapshot,
+              blockHeight: resolvedBlockHeight,
+            });
+          } else {
+            setExplorerSyncError(
+              addrSnapshot.error || "Unable to reach SealNet Explorer"
+            );
+            setExplorerState((prev) =>
+              prev && prev.address === addrSnapshot.address
+                ? { ...prev, error: addrSnapshot.error }
+                : prev
+            );
+          }
         }
 
         const anyCoreEndpointReachable =
           ov.isLive ||
           pool.poolReachable ||
-          Boolean(walletData?.explorerReachable);
+          Boolean(addrSnapshot?.explorerReachable);
         if (anyCoreEndpointReachable) {
           setConsecutiveSyncFailures(0);
         } else {
@@ -967,21 +1263,30 @@ export function App() {
           setConsecutiveSyncFailures((c) => c + 1);
         }
       } finally {
-        if (active) setChainReady(true);
+        inFlight = false;
+        if (active) {
+          setChainReady(true);
+          pollTimerId = window.setTimeout(
+            () => void syncAll(),
+            config.miner.poolPollIntervalMs
+          );
+        }
       }
     };
 
     void syncAll();
-    const id = window.setInterval(() => void syncAll(), config.miner.poolPollIntervalMs);
     return () => {
       active = false;
       window.clearTimeout(syncDeadline);
-      window.clearInterval(id);
+      if (pollTimerId !== null) {
+        window.clearTimeout(pollTimerId);
+      }
     };
   }, [
     config,
     payoutAddress,
     preferences.payoutNotifications,
+    hydrateSnapshotInBackground,
   ]);
 
   // Complete splash screen handoff cleanly after >= 1.2s smooth display
@@ -1165,6 +1470,8 @@ export function App() {
               poolState={poolState}
               estimatedDailySlnt={stabilizedDailySlnt}
               isReconnecting={isReconnecting}
+              poolReachable={poolReachable}
+              explorerReachable={explorerReachable}
               gpu={primaryGpu}
               gpus={discreteGpus}
               selectedGpuIndices={preferences.selectedGpuIndices}
@@ -1205,8 +1512,12 @@ export function App() {
               acceptedShares={minerStatus.acceptedShares}
               gpu={primaryGpu}
               networkOverview={networkOverview}
+              immatureCoinbaseSlnt={explorerState?.immatureCoinbaseSlnt ?? 0}
+              explorerBaseUrl={config.endpoints.explorerBaseUrl}
               minerStatus={minerStatus}
               isReconnecting={isReconnecting}
+              poolReachable={poolReachable}
+              explorerReachable={explorerReachable}
               friendlyError={effectiveFriendlyError}
               minersFolder={minersFolder}
               settingUpMiner={settingUpMiner}
@@ -1242,6 +1553,23 @@ export function App() {
               config={config}
               activeWallet={activeWallet}
               manuallyLocked={walletManuallyLocked}
+              sharedExplorerState={explorerState}
+              sharedExplorerError={explorerSyncError}
+              hydratingExplorer={hydratingExplorer}
+              txHydrationProgress={txHydrationProgress}
+              onRefreshExplorer={refreshWalletExplorerNow}
+              onSubTabChanged={(subTab) => {
+                if (subTab === "activity") {
+                  setTransferFocus("activity");
+                  setActiveView("activity");
+                } else if (subTab === "send-receive") {
+                  setTransferFocus("send");
+                  setActiveView("transfer");
+                } else {
+                  setTransferFocus("all");
+                  setActiveView("transfer");
+                }
+              }}
               focusSection={
                 activeView === "activity"
                   ? "activity"
@@ -1266,24 +1594,20 @@ export function App() {
               onExplorerStateChanged={(next) => {
                 if (!next) {
                   setExplorerState(null);
+                  setExplorerSyncError(null);
                   return;
                 }
                 if (next.explorerReachable) {
+                  setExplorerSyncError(null);
+                  setExplorerReachable(true);
                   setConsecutiveSyncFailures(0);
+                } else {
+                  setExplorerSyncError(
+                    next.error || "Unable to reach SealNet Explorer"
+                  );
+                  setExplorerReachable(false);
                 }
-                setExplorerState((prev) => {
-                  if (!prev || prev.address !== next.address) {
-                    return next;
-                  }
-                  if (!next.explorerReachable) {
-                    return prev;
-                  }
-                  return {
-                    ...next,
-                    blockHeight:
-                      next.blockHeight > 0 ? next.blockHeight : prev.blockHeight,
-                  };
-                });
+                setExplorerState((prev) => mergeWalletExplorerState(prev, next));
               }}
             />
           </div>
@@ -1358,6 +1682,29 @@ export function App() {
         onInstall={() => void handleInstallUpdate()}
         onDismiss={() => setUpdateModalOpen(false)}
       />
+
+      {/* Full-Screen Passphrase Lock / Unlock Overlay */}
+      {vaultCheckComplete && storedVault && !activeWallet && (
+        <WalletLockOverlay
+          storedVault={storedVault}
+          minerRunning={minerStatus.running}
+          minerPaused={isPausedAny}
+          onUnlocked={(wallet) => {
+            setWalletManuallyLocked(false);
+            setActiveWallet(wallet);
+          }}
+          onResetComplete={() => {
+            setStoredVault(null);
+            setActiveWallet(null);
+            setExplorerState(null);
+            setExplorerSyncError(null);
+            setWalletManuallyLocked(false);
+            setTransferFocus("all");
+            setActiveView("transfer");
+            showToast("Wallet vault cleared");
+          }}
+        />
+      )}
     </div>
   );
 }

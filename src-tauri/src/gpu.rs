@@ -445,13 +445,17 @@ pub fn collect_discrete_gpus() -> Vec<GpuDevice> {
 }
 
 #[tauri::command]
-pub fn detect_gpus() -> Vec<GpuDevice> {
-    collect_discrete_gpus()
+pub async fn detect_gpus() -> Vec<GpuDevice> {
+    tokio::task::spawn_blocking(collect_discrete_gpus)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn poll_gpu_telemetry() -> Vec<GpuDevice> {
-    collect_discrete_gpus()
+pub async fn poll_gpu_telemetry() -> Vec<GpuDevice> {
+    tokio::task::spawn_blocking(collect_discrete_gpus)
+        .await
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

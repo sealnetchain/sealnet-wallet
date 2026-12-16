@@ -1,8 +1,17 @@
 import * as bitcoin from "bitcoinjs-lib";
 import * as ecc from "@bitcoinerlab/secp256k1";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, migrateStratumUrl } from "../config";
 import { decryptWalletSecret, encryptWalletSecret } from "../crypto-vault";
+import {
+  clearConfirmedTxCache,
+  fetchLiveNetworkOverview,
+  fetchWalletExplorerState,
+  filterWalletTransactions,
+  mergeWalletExplorerState,
+  type WalletExplorerState,
+  type WalletTxHistoryItem,
+} from "../explorer-api";
 import {
   buildMinerLaunchCommand,
   filterDiscreteGpus,
@@ -655,5 +664,336 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
     });
     expect(bzHardened.args).toContain("--http_address");
     expect(bzHardened.args).toContain("127.0.0.1");
+  });
+
+  it("orders transactions newest-first, preserves assetDeltas, and recalculates cached coinbase maturity past 100 blocks", async () => {
+    clearConfirmedTxCache();
+    const addr = "SfNy5oLisCyQUFYmVCuxbSyJ3PtEEmaAbr";
+    const txOldCoinbase = "1".repeat(64);
+    const txMidAssetRecv = "2".repeat(64);
+    const txNewAssetSend = "3".repeat(64);
+    const otherAddr = "SX1rduv66snXwvwqeeaRBMcWRdwCZLYW1V";
+
+    let currentTip = 15505;
+    let txDetailFetches = 0;
+
+    const txDetails: Record<string, Record<string, unknown>> = {
+      [txOldCoinbase]: {
+        txid: txOldCoinbase,
+        blockheight: 15500,
+        time: 1797250000,
+        confirmations: 6,
+        vin: [{ coinbase: "038c3c00" }],
+        vout: [
+          {
+            value: 5,
+            n: 0,
+            scriptPubKey: { hex: "76a9140088ac", addresses: [addr] },
+          },
+        ],
+      },
+      [txMidAssetRecv]: {
+        txid: txMidAssetRecv,
+        blockheight: 15503,
+        time: 1797255000,
+        confirmations: 3,
+        vin: [{ address: otherAddr, value: 0.1 }],
+        vout: [
+          {
+            value: 0,
+            n: 0,
+            scriptPubKey: {
+              hex: "76a9140088ac",
+              addresses: [addr],
+              asset: { name: "SEALGOLD", amount: 100 },
+            },
+          },
+        ],
+      },
+      [txNewAssetSend]: {
+        txid: txNewAssetSend,
+        blockheight: 15505,
+        time: 1797260000,
+        confirmations: 1,
+        vin: [{ txid: txMidAssetRecv, vout: 0 }],
+        vout: [
+          {
+            value: 0,
+            n: 0,
+            scriptPubKey: {
+              hex: "76a9140088ac",
+              addresses: [otherAddr],
+              asset: { name: "SEALGOLD", amount: 25 },
+            },
+          },
+          {
+            value: 0,
+            n: 1,
+            scriptPubKey: {
+              hex: "76a9140088ac",
+              addresses: [addr],
+              asset: { name: "SEALGOLD", amount: 75 },
+            },
+          },
+        ],
+      },
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/overview")) {
+          return new Response(JSON.stringify({ height: currentTip }), {
+            status: 200,
+          });
+        }
+        if (url.endsWith(`/api/search/${addr}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "address",
+              data: {
+                address: addr,
+                balance: { balance: 500_000_000, received: 500_000_000 },
+                assets: { SEALGOLD: 75 },
+                // Explorer returns newest-first
+                txids: [txNewAssetSend, txMidAssetRecv, txOldCoinbase],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        const txMatch = url.match(/\/api\/search\/([0-9a-f]{64})$/i);
+        if (txMatch && txDetails[txMatch[1]]) {
+          txDetailFetches += 1;
+          return new Response(
+            JSON.stringify({ type: "tx", data: txDetails[txMatch[1]] }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+
+    try {
+      const progressEvents: { completed: number; total: number }[] = [];
+      const first = await fetchWalletExplorerState(
+        addr,
+        DEFAULT_CONFIG,
+        undefined,
+        null,
+        (p) => progressEvents.push(p)
+      );
+      expect(first.explorerReachable).toBe(true);
+      expect(txDetailFetches).toBe(3);
+      expect(progressEvents[0]).toEqual({ completed: 0, total: 3 });
+      expect(progressEvents[progressEvents.length - 1]).toEqual({
+        completed: 3,
+        total: 3,
+      });
+
+      // Newest-first UI order preserved
+      expect(first.transactions.map((t) => t.txid)).toEqual([
+        txNewAssetSend,
+        txMidAssetRecv,
+        txOldCoinbase,
+      ]);
+      expect(first.transactions[0].assetDeltas).toEqual([
+        { name: "SEALGOLD", delta: -25 },
+      ]);
+      expect(first.transactions[1].assetDeltas).toEqual([
+        { name: "SEALGOLD", delta: 100 },
+      ]);
+      expect(first.transactions[2].confirmations).toBe(6);
+      expect(first.immatureCoinbaseSlnt).toBe(5);
+
+      // Advance tip past 100-block coinbase maturity boundary; cached txs should NOT re-fetch
+      currentTip = 15600;
+      txDetailFetches = 0;
+      const second = await fetchWalletExplorerState(addr, DEFAULT_CONFIG);
+      expect(txDetailFetches).toBe(0);
+      expect(second.transactions[2].confirmations).toBe(101);
+      expect(second.immatureCoinbaseSlnt).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      clearConfirmedTxCache();
+    }
+  });
+
+  it("preserves prior explorerState and never wipes null to 0.0000 SLNT on offline errors", () => {
+    const failedSync: WalletExplorerState = {
+      address: "SfNy5oLisCyQUFYmVCuxbSyJ3PtEEmaAbr",
+      balanceSlnt: 0,
+      receivedSlnt: 0,
+      sentSlnt: 0,
+      sealgoldBalance: 0,
+      assetBalances: [],
+      utxos: [],
+      transactions: [],
+      txCount: 0,
+      blockHeight: 0,
+      explorerReachable: false,
+      lastSyncedAt: new Date().toISOString(),
+      error: "Request timed out",
+    };
+
+    // Never turn initial null into 0.0000 SLNT / empty transactions
+    expect(mergeWalletExplorerState(null, failedSync)).toBeNull();
+
+    const validState: WalletExplorerState = {
+      address: "SfNy5oLisCyQUFYmVCuxbSyJ3PtEEmaAbr",
+      balanceSlnt: 9128.16162177,
+      receivedSlnt: 9128.16162177,
+      sentSlnt: 0,
+      sealgoldBalance: 12.5,
+      assetBalances: [{ name: "SEALGOLD", balance: 12.5 }],
+      utxos: [],
+      transactions: [{ txid: "a".repeat(64), kind: "Mining Reward", slntDelta: 5 }],
+      txCount: 1,
+      blockHeight: 15570,
+      explorerReachable: true,
+      lastSyncedAt: new Date().toISOString(),
+    };
+
+    const preserved = mergeWalletExplorerState(validState, failedSync);
+    expect(preserved).not.toBeNull();
+    expect(preserved?.balanceSlnt).toBe(9128.16162177);
+    expect(preserved?.transactions).toHaveLength(1);
+    expect(preserved?.error).toBe("Request timed out");
+
+    // Partial tx hydration merges by txid without dropping prior rows
+    const partialUpdate: WalletExplorerState = {
+      ...validState,
+      txCount: 2,
+      transactions: [
+        {
+          txid: "b".repeat(64),
+          kind: "Received",
+          slntDelta: 10,
+          confirmations: 1,
+          time: 1797264000,
+        },
+      ],
+    };
+    const mergedPartial = mergeWalletExplorerState(validState, partialUpdate);
+    expect(mergedPartial?.transactions).toHaveLength(2);
+    expect(mergedPartial?.transactions[0].txid).toBe("b".repeat(64));
+
+    // Empty partial sync never wipes existing rows either
+    const emptyReachableUpdate: WalletExplorerState = {
+      ...validState,
+      txCount: 2,
+      transactions: [],
+    };
+    const mergedEmpty = mergeWalletExplorerState(validState, emptyReachableUpdate);
+    expect(mergedEmpty?.transactions).toHaveLength(1);
+
+    // Address switch with failed lookup clears old address instead of leaking it
+    const otherAddrFailed: WalletExplorerState = {
+      ...failedSync,
+      address: "SX1rduv66snXwvwqeeaRBMcWRdwCZLYW1V",
+    };
+    expect(mergeWalletExplorerState(validState, otherAddrFailed)).toBeNull();
+  });
+
+  it("falls back to www.sealnetchain.tech/api/network-stats when explorer /api/overview fails", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/overview") || url.includes("/api/stats")) {
+          return new Response("Gateway Timeout", { status: 504 });
+        }
+        if (url === "https://www.sealnetchain.tech/api/network-stats") {
+          return new Response(
+            JSON.stringify({
+              source: "live",
+              isLive: true,
+              height: 15585,
+              difficulty: 2.10366845,
+              networkHashrateMh: 124.83,
+              blockReward: 5,
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+
+    try {
+      const ov = await fetchLiveNetworkOverview(DEFAULT_CONFIG);
+      expect(ov.isLive).toBe(true);
+      expect(ov.blockHeight).toBe(15585);
+      expect(ov.difficulty).toBeCloseTo(2.10366845, 5);
+      expect(ov.networkHashrateMh).toBeCloseTo(124.83, 2);
+      expect(ov.blockRewardSlnt).toBe(5);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("filters transactions by type, maturity status, asset, and txid search", () => {
+    const txs: WalletTxHistoryItem[] = [
+      {
+        txid: "aaa111".padEnd(64, "0"),
+        kind: "Mining Reward",
+        confirmations: 45,
+        slntDelta: 5,
+      },
+      {
+        txid: "bbb222".padEnd(64, "0"),
+        kind: "Mining Reward",
+        confirmations: 120,
+        slntDelta: 5,
+      },
+      {
+        txid: "ccc333".padEnd(64, "0"),
+        kind: "Received",
+        confirmations: 3,
+        slntDelta: 0,
+        assetDeltas: [{ name: "SEALGOLD", delta: 25 }],
+      },
+      {
+        txid: "ddd444".padEnd(64, "0"),
+        kind: "Sent",
+        confirmations: 0,
+        slntDelta: -10,
+      },
+    ];
+
+    expect(
+      filterWalletTransactions(txs, {
+        type: "mining",
+        status: "immature",
+        asset: "all",
+        search: "",
+      }).map((t) => t.txid)
+    ).toEqual(["aaa111".padEnd(64, "0")]);
+
+    expect(
+      filterWalletTransactions(txs, {
+        type: "all",
+        status: "mature",
+        asset: "all",
+        search: "",
+      }).map((t) => t.txid)
+    ).toEqual(["bbb222".padEnd(64, "0"), "ccc333".padEnd(64, "0")]);
+
+    expect(
+      filterWalletTransactions(txs, {
+        type: "all",
+        status: "all",
+        asset: "SEALGOLD",
+        search: "",
+      }).map((t) => t.txid)
+    ).toEqual(["ccc333".padEnd(64, "0")]);
+
+    expect(
+      filterWalletTransactions(txs, {
+        type: "all",
+        status: "pending",
+        asset: "all",
+        search: "DDD444",
+      }).map((t) => t.txid)
+    ).toEqual(["ddd444".padEnd(64, "0")]);
   });
 });

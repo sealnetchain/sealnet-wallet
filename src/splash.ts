@@ -1,4 +1,7 @@
+import { getVersion } from "@tauri-apps/api/app";
+import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import appConfig from "../config.json";
 import "./splash.css";
 
 interface SplashStatusPayload {
@@ -14,8 +17,22 @@ document.addEventListener(
   { capture: true }
 );
 
+const versionEl = document.getElementById("splash-version");
 const statusEl = document.getElementById("splash-status");
 const progressEl = document.getElementById("splash-progress");
+
+if (versionEl) {
+  versionEl.textContent = `v${appConfig.version}`;
+  if (isTauri()) {
+    void getVersion()
+      .then((ver) => {
+        if (ver && versionEl) {
+          versionEl.textContent = `v${ver}`;
+        }
+      })
+      .catch(() => undefined);
+  }
+}
 
 function applyState(text?: string, progress?: number): void {
   if (statusEl && typeof text === "string" && text.trim()) {

@@ -30,6 +30,8 @@ interface ControlDockProps {
   poolState: PoolTrackerState | null;
   estimatedDailySlnt?: number;
   isReconnecting?: boolean;
+  poolReachable?: boolean;
+  explorerReachable?: boolean;
   gpu: GpuDevice | null;
   gpus: GpuDevice[];
   selectedGpuIndices: number[];
@@ -102,6 +104,8 @@ export function ControlDock({
   poolState,
   estimatedDailySlnt,
   isReconnecting = false,
+  poolReachable = true,
+  explorerReachable = true,
   gpu,
   gpus,
   selectedGpuIndices,
@@ -179,8 +183,8 @@ export function ControlDock({
   const showAdminPowerPrompt =
     !minerStatus.isAdmin &&
     (hasCappedPowerLimit ||
-      minerStatus.nvmlPermissionNeeded ||
-      (preferences.gpuMode !== "max" && minerStatus.softwareDutyActive));
+      (preferences.gpuMode !== "max" &&
+        (minerStatus.nvmlPermissionNeeded || minerStatus.softwareDutyActive)));
 
   const primaryDisplayGpu = effectiveActiveGpus[0] ?? gpu;
   const totalPowerWatts = effectiveActiveGpus.reduce((sum, g) => {
@@ -426,18 +430,19 @@ export function ControlDock({
           <div className="flex items-center justify-between gap-2 rounded-xl border border-[#D4AF37]/30 bg-[#081913] px-2.5 py-1.5 text-[11px]">
             <span className="truncate font-medium text-[#CBD5E1]">
               {cappedGpu
-                ? `Capped ${cappedGpu.currentPowerLimitWatts?.toFixed(0)}W / ${cappedGpu.defaultTdpWatts?.toFixed(0)}W`
+                ? `Capped ${cappedGpu.currentPowerLimitWatts?.toFixed(0)}/${cappedGpu.defaultTdpWatts?.toFixed(0)}W`
                 : minerStatus.softwareDutyActive
-                  ? "Software throttle active"
-                  : "Power limit requires Admin"}
+                  ? "Software throttle"
+                  : "Power control needs Admin"}
             </span>
             <button
               type="button"
               onClick={onEnableAdminPower}
+              title="Restart SealNet Desktop as Administrator to apply GPU wattage & clock limits natively"
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[#D4AF37]/20 px-2.5 py-0.5 text-[11px] font-bold text-[#F3E5AB] transition-colors hover:bg-[#D4AF37]/35"
             >
               <ShieldCheck className="h-3 w-3 text-[#D4AF37]" />
-              <span>Enable Power Control (Admin)</span>
+              <span>Enable Admin</span>
             </button>
           </div>
         )}
@@ -593,11 +598,28 @@ export function ControlDock({
             <span>Treasury</span>
           </div>
           <div className="flex items-center gap-1.5">
-            {isReconnecting && (
-              <span className="rounded-full bg-[#081913]/20 px-2 py-0.5 text-[10px] font-bold text-[#081913]">
+            {isReconnecting ? (
+              <span
+                title={`Pool: ${poolReachable ? "Online" : "Offline"} · Explorer: ${explorerReachable ? "Online" : "Offline"}`}
+                className="rounded-full bg-[#081913]/20 px-2 py-0.5 text-[10px] font-bold text-[#081913]"
+              >
                 Offline / Reconnecting...
               </span>
-            )}
+            ) : !explorerReachable ? (
+              <span
+                title={`Pool: ${poolReachable ? "Online" : "Offline"} · Explorer: Offline`}
+                className="rounded-full bg-[#081913]/20 px-2 py-0.5 text-[10px] font-bold text-[#081913]"
+              >
+                Explorer Sync Delayed
+              </span>
+            ) : !poolReachable ? (
+              <span
+                title="Pool: Unreachable · Explorer: Online"
+                className="rounded-full bg-[#081913]/20 px-2 py-0.5 text-[10px] font-bold text-[#081913]"
+              >
+                Pool Unreachable
+              </span>
+            ) : null}
             {walletAddress && (
               <button
                 type="button"

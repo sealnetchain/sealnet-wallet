@@ -5,6 +5,8 @@ import {
   ArrowUpRight,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Coins,
   Copy,
   Eye,
@@ -16,11 +18,13 @@ import {
   PlusCircle,
   QrCode,
   RefreshCw,
+  Search,
   Send,
   ShieldCheck,
   Trash2,
   Unlock,
   Upload,
+  X,
 } from "lucide-react";
 import type { SealNetAppConfig } from "../lib/config";
 import {
@@ -36,7 +40,13 @@ import {
 import {
   broadcastSignedTransaction,
   fetchWalletExplorerState,
+  filterWalletTransactions,
+  mergeWalletExplorerState,
   openExternalUrl,
+  type TxAssetFilter,
+  type TxHydrationProgress,
+  type TxStatusFilter,
+  type TxTypeFilter,
   type WalletExplorerState,
 } from "../lib/explorer-api";
 import {
@@ -64,11 +74,19 @@ export interface ActiveWalletSession {
   derivationPath?: string;
 }
 
+export type WalletSubTab = "activity" | "send-receive" | "backup";
+
 interface WalletTabProps {
   config: SealNetAppConfig;
   activeWallet: ActiveWalletSession | null;
   manuallyLocked?: boolean;
   focusSection?: "all" | "send" | "receive" | "activity";
+  sharedExplorerState?: WalletExplorerState | null;
+  sharedExplorerError?: string | null;
+  hydratingExplorer?: boolean;
+  txHydrationProgress?: TxHydrationProgress | null;
+  onRefreshExplorer?: () => Promise<void>;
+  onSubTabChanged?: (tab: WalletSubTab) => void;
   onWalletUnlocked: (wallet: ActiveWalletSession | null) => void;
   onLockWallet?: () => void;
   onVaultChanged?: (vault: EncryptedVault | null) => void;
@@ -78,7 +96,6 @@ interface WalletTabProps {
 type OnboardingView = "choose" | "create-show" | "create-verify" | "import";
 type ImportMode = "mnemonic" | "wif";
 type FeeTier = "low" | "normal" | "fast";
-type WalletSubTab = "activity" | "send-receive" | "backup";
 
 function truncateAddressMiddle(address: string, head = 6, tail = 6): string {
   if (address.length <= head + tail + 3) return address;
@@ -96,6 +113,12 @@ export function WalletTab({
   activeWallet,
   manuallyLocked = false,
   focusSection = "all",
+  sharedExplorerState = null,
+  sharedExplorerError = null,
+  hydratingExplorer = false,
+  txHydrationProgress = null,
+  onRefreshExplorer,
+  onSubTabChanged,
   onWalletUnlocked,
   onLockWallet,
   onVaultChanged,
@@ -132,11 +155,62 @@ export function WalletTab({
       : "activity"
   );
   const [explorerState, setExplorerState] = useState<WalletExplorerState | null>(
+    () =>
+      sharedExplorerState && sharedExplorerState.address === activeWallet?.address
+        ? sharedExplorerState
+        : null
+  );
+  const [localExplorerError, setLocalExplorerError] = useState<string | null>(
     null
   );
   const [loadingExplorer, setLoadingExplorer] = useState(false);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const [localProgress, setLocalProgress] =
+    useState<TxHydrationProgress | null>(null);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
+  const [txTypeFilter, setTxTypeFilter] = useState<TxTypeFilter>("all");
+  const [txStatusFilter, setTxStatusFilter] = useState<TxStatusFilter>("all");
+  const [txAssetFilter, setTxAssetFilter] = useState<TxAssetFilter>("all");
+  const [txSearchQuery, setTxSearchQuery] = useState("");
+  const [txPage, setTxPage] = useState(1);
+  const explorerStateRef = useRef<WalletExplorerState | null>(explorerState);
+  explorerStateRef.current = explorerState;
+  const onWalletUnlockedRef = useRef(onWalletUnlocked);
+  onWalletUnlockedRef.current = onWalletUnlocked;
+  const onVaultChangedRef = useRef(onVaultChanged);
+  onVaultChangedRef.current = onVaultChanged;
+  const onRefreshExplorerRef = useRef(onRefreshExplorer);
+  onRefreshExplorerRef.current = onRefreshExplorer;
+  const onExplorerStateChangedRef = useRef(onExplorerStateChanged);
+  onExplorerStateChangedRef.current = onExplorerStateChanged;
+  const sharedExplorerStateRef = useRef(sharedExplorerState);
+  sharedExplorerStateRef.current = sharedExplorerState;
+  const hydratingExplorerRef = useRef(hydratingExplorer);
+  hydratingExplorerRef.current = hydratingExplorer;
+  const txHydrationProgressRef = useRef(txHydrationProgress);
+  txHydrationProgressRef.current = txHydrationProgress;
+  const lastNotifiedVaultKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!activeWallet) {
+      setExplorerState(null);
+      setLocalExplorerError(null);
+      return;
+    }
+    if (sharedExplorerState && sharedExplorerState.address === activeWallet.address) {
+      setExplorerState(sharedExplorerState);
+      if (sharedExplorerState.explorerReachable && !sharedExplorerError) {
+        setLocalExplorerError(null);
+      }
+    } else if (
+      explorerStateRef.current &&
+      explorerStateRef.current.address !== activeWallet.address
+    ) {
+      setExplorerState(null);
+      setLocalExplorerError(null);
+    }
+  }, [activeWallet, sharedExplorerState, sharedExplorerError]);
 
   useEffect(() => {
     if (focusSection === "send" || focusSection === "receive") {
@@ -187,7 +261,11 @@ export function WalletTab({
       const vault = await readEncryptedVault();
       if (!active) return;
       setStoredVault(vault);
-      onVaultChanged?.(vault);
+      const vaultKey = vault ? `${vault.address}:${vault.createdAt}` : "none";
+      if (lastNotifiedVaultKeyRef.current !== vaultKey) {
+        lastNotifiedVaultKeyRef.current = vaultKey;
+        onVaultChangedRef.current?.(vault);
+      }
       if (
         vault &&
         !activeWallet &&
@@ -203,7 +281,7 @@ export function WalletTab({
               plain.kind === "mnemonic"
                 ? deriveWalletFromMnemonic(plain.secret, plain.derivationPath)
                 : deriveWalletFromWif(plain.secret);
-            onWalletUnlocked({
+            onWalletUnlockedRef.current({
               address: derived.address,
               wif: derived.wif,
               kind: plain.kind,
@@ -220,32 +298,53 @@ export function WalletTab({
     return () => {
       active = false;
     };
-  }, [activeWallet, manuallyLocked, onWalletUnlocked, onVaultChanged]);
+  }, [activeWallet?.address, manuallyLocked]);
 
-  const refreshExplorer = useCallback(async () => {
+  const refreshExplorer = useCallback(async (isManual = false) => {
     if (!activeWallet) return;
     setLoadingExplorer(true);
-    const data = await fetchWalletExplorerState(activeWallet.address, config);
-    setExplorerState((prev) => {
-      if (!prev || prev.address !== data.address) {
-        return data;
+    if (isManual) setManualRefreshing(true);
+    try {
+      if (onRefreshExplorerRef.current) {
+        setLocalExplorerError(null);
+        await onRefreshExplorerRef.current();
+        return;
       }
-      if (!data.explorerReachable) {
-        return { ...prev, error: data.error };
+      const data = await fetchWalletExplorerState(
+        activeWallet.address,
+        config,
+        undefined,
+        explorerStateRef.current,
+        setLocalProgress
+      );
+      if (data.explorerReachable) {
+        setLocalExplorerError(null);
+      } else {
+        setLocalExplorerError(data.error || "Unable to reach SealNet Explorer");
       }
-      return {
-        ...data,
-        blockHeight: data.blockHeight > 0 ? data.blockHeight : prev.blockHeight,
-      };
-    });
-    onExplorerStateChanged?.(data);
-    setLoadingExplorer(false);
-  }, [activeWallet, config, onExplorerStateChanged]);
+      setExplorerState((prev) => mergeWalletExplorerState(prev, data));
+      onExplorerStateChangedRef.current?.(data);
+    } finally {
+      setLoadingExplorer(false);
+      setManualRefreshing(false);
+      setLocalProgress(null);
+    }
+  }, [activeWallet?.address, config]);
 
   useEffect(() => {
     if (!activeWallet) return;
+    if (hydratingExplorerRef.current) return;
+    const curShared = sharedExplorerStateRef.current;
+    const alreadySyncedOrPending =
+      curShared &&
+      curShared.address === activeWallet.address &&
+      curShared.explorerReachable &&
+      (curShared.txCount === 0 ||
+        curShared.transactions.length > 0 ||
+        txHydrationProgressRef.current !== null);
+    if (alreadySyncedOrPending) return;
     void refreshExplorer();
-  }, [activeWallet, refreshExplorer]);
+  }, [activeWallet?.address, refreshExplorer]);
 
   const draftWords = useMemo(
     () => (draftMnemonic ? draftMnemonic.split(" ") : []),
@@ -265,6 +364,37 @@ export function WalletTab({
       return null;
     }
   }, [importMode, importSecret, config.network.derivationPath]);
+
+  const allTransactions = explorerState?.transactions ?? [];
+  const filteredTransactions = useMemo(
+    () =>
+      filterWalletTransactions(allTransactions, {
+        type: txTypeFilter,
+        status: txStatusFilter,
+        asset: txAssetFilter,
+        search: txSearchQuery,
+      }),
+    [allTransactions, txTypeFilter, txStatusFilter, txAssetFilter, txSearchQuery]
+  );
+  const TX_PAGE_SIZE = 10;
+  const totalTxPages = Math.max(
+    1,
+    Math.ceil(filteredTransactions.length / TX_PAGE_SIZE)
+  );
+  const safeTxPage = Math.min(txPage, totalTxPages);
+  const paginatedTransactions = useMemo(() => {
+    const start = (safeTxPage - 1) * TX_PAGE_SIZE;
+    return filteredTransactions.slice(start, start + TX_PAGE_SIZE);
+  }, [filteredTransactions, safeTxPage]);
+  const hasActiveTxFilter =
+    txTypeFilter !== "all" ||
+    txStatusFilter !== "all" ||
+    txAssetFilter !== "all" ||
+    txSearchQuery.trim() !== "";
+
+  useEffect(() => {
+    setTxPage(1);
+  }, [txTypeFilter, txStatusFilter, txAssetFilter, txSearchQuery, activeWallet?.address]);
 
   function startNewWalletFlow() {
     setAuthError(null);
@@ -1101,6 +1231,36 @@ export function WalletTab({
   // 3. UNLOCKED WALLET VIEW (Top Summary Strip + Clean 3-Tab Switcher)
   const slntBal = explorerState?.balanceSlnt ?? 0;
   const sealgoldBal = explorerState?.sealgoldBalance ?? 0;
+  const effectiveExplorerError = onRefreshExplorer
+    ? (sharedExplorerError ?? explorerState?.error ?? null)
+    : (localExplorerError ?? sharedExplorerError ?? explorerState?.error ?? null);
+  const activeProgress = txHydrationProgress ?? localProgress;
+  const hasLoadedTransactions = allTransactions.length > 0;
+  const isSyncingAny = loadingExplorer || hydratingExplorer;
+  const hasInitialSyncFailure =
+    !explorerState && Boolean(effectiveExplorerError) && !isSyncingAny;
+  const hasTxDetailFailure = Boolean(
+    explorerState &&
+      explorerState.txCount > 0 &&
+      !hasLoadedTransactions &&
+      !isSyncingAny &&
+      activeProgress === null
+  );
+  const showInitialLoadingProgress =
+    !hasInitialSyncFailure &&
+    (explorerState === null ||
+      (explorerState.transactions.length === 0 &&
+        (hydratingExplorer || loadingExplorer || activeProgress !== null)));
+  const progressPercent =
+    activeProgress && activeProgress.total > 0
+      ? Math.min(
+          100,
+          Math.max(
+            6,
+            Math.round((activeProgress.completed / activeProgress.total) * 100)
+          )
+        )
+      : 12;
   const explorerRootUrl = config.endpoints.explorerBaseUrl.replace(/\/+$/, "");
   const buildExplorerQueryUrl = (query: string) =>
     `${explorerRootUrl}/?q=${encodeURIComponent(query)}`;
@@ -1127,10 +1287,12 @@ export function WalletTab({
               SLNT Balance
             </div>
             <div className="font-mono text-2xl font-black text-[#F8FAFC] tabular-nums">
-              {slntBal.toLocaleString("en-US", {
-                minimumFractionDigits: 4,
-                maximumFractionDigits: 8,
-              })}{" "}
+              {hasInitialSyncFailure
+                ? "—"
+                : slntBal.toLocaleString("en-US", {
+                    minimumFractionDigits: 4,
+                    maximumFractionDigits: 8,
+                  })}{" "}
               <span className="text-xs font-bold text-[#10B981]">SLNT</span>
             </div>
           </div>
@@ -1142,27 +1304,42 @@ export function WalletTab({
               SealGold Rewards
             </div>
             <div className="font-mono text-2xl font-black text-[#F3E5AB] tabular-nums">
-              {sealgoldBal.toLocaleString("en-US", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 8,
-              })}
+              {hasInitialSyncFailure
+                ? "—"
+                : sealgoldBal.toLocaleString("en-US", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 8,
+                  })}
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-[#10B981]/25 bg-[#10B981]/10 px-3 py-1 text-[11px] font-medium text-[#10B981]">
-            <span
-              className={`h-1.5 w-1.5 rounded-full bg-[#10B981] ${
-                loadingExplorer ? "animate-ping" : ""
-              }`}
-            />
-            <span>
-              {loadingExplorer
-                ? "Wallet Ready · Syncing..."
-                : "Wallet Ready · Live Sync Active"}
-            </span>
-          </div>
+          {hasInitialSyncFailure ? (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/40 bg-[#2A1D0B] px-3 py-1 text-[11px] font-semibold text-[#FDE68A]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
+              <span>Explorer Unavailable</span>
+            </div>
+          ) : effectiveExplorerError && !manualRefreshing && !showInitialLoadingProgress ? (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#F59E0B]/45 bg-[#2A1D0B] px-3 py-1 text-[11px] font-semibold text-[#FDE68A]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
+              <span>Cached Balance · Reconnecting</span>
+            </div>
+          ) : showInitialLoadingProgress || manualRefreshing ? (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#10B981]/25 bg-[#10B981]/10 px-3 py-1 text-[11px] font-medium text-[#10B981]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
+              <span>
+                {activeProgress && activeProgress.total > 0
+                  ? `Syncing transactions (${activeProgress.completed}/${activeProgress.total})...`
+                  : "Loading transactions..."}
+              </span>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#10B981]/25 bg-[#10B981]/10 px-3 py-1 text-[11px] font-medium text-[#10B981]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
+              <span>Wallet Ready · Live Sync Active</span>
+            </div>
+          )}
 
           <button
             type="button"
@@ -1184,13 +1361,13 @@ export function WalletTab({
 
           <button
             type="button"
-            onClick={() => void refreshExplorer()}
-            disabled={loadingExplorer}
+            onClick={() => void refreshExplorer(true)}
+            disabled={isSyncingAny}
             title="Refresh live balance & activity"
             className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-[#081913] text-[#CBD5E1] transition-colors hover:border-[#10B981]/50 hover:text-[#10B981] disabled:opacity-60"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${loadingExplorer ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${manualRefreshing ? "animate-spin" : ""}`}
             />
           </button>
         </div>
@@ -1217,7 +1394,10 @@ export function WalletTab({
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setWalletTab(tabItem.id)}
+              onClick={() => {
+                setWalletTab(tabItem.id);
+                onSubTabChanged?.(tabItem.id);
+              }}
               className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
                 active
                   ? "bg-[#D4AF37] text-[#081913]"
@@ -1240,6 +1420,12 @@ export function WalletTab({
               <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
                 Recent Transactions &amp; Explorer
               </h3>
+              {hasLoadedTransactions && (
+                <span className="rounded-full border border-white/10 bg-[#081913] px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#CBD5E1] tabular-nums">
+                  {filteredTransactions.length}
+                  {hasActiveTxFilter ? ` / ${allTransactions.length}` : ""}
+                </span>
+              )}
             </div>
 
             <a
@@ -1257,15 +1443,206 @@ export function WalletTab({
             </a>
           </div>
 
+          {hasLoadedTransactions && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-white/10 bg-[#081913] p-3">
+              {/* Type Filter Pills */}
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { id: "all", label: "All" },
+                    { id: "mining", label: "Mining" },
+                    { id: "received", label: "Received" },
+                    { id: "sent", label: "Sent" },
+                  ] as const
+                ).map((item) => {
+                  const active = txTypeFilter === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setTxTypeFilter(item.id)}
+                      className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        active
+                          ? "bg-[#D4AF37] text-[#081913]"
+                          : "text-[#CBD5E1] hover:bg-[#194232]/60 hover:text-[#F8FAFC]"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Status, Asset & TxID Search */}
+              <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+                <select
+                  aria-label="Filter by transaction status"
+                  value={txStatusFilter}
+                  onChange={(e) =>
+                    setTxStatusFilter(e.target.value as TxStatusFilter)
+                  }
+                  className="h-8 cursor-pointer rounded-lg border border-white/10 bg-[#0E261D] px-2.5 text-[11px] font-semibold text-[#CBD5E1] focus:border-[#D4AF37] focus:outline-none"
+                >
+                  <option value="all">All Status</option>
+                  <option value="confirmed">Confirmed</option>
+                  <option value="mature">Spendable (100+ conf)</option>
+                  <option value="immature">Immature (&lt;100 conf)</option>
+                  <option value="pending">Pending</option>
+                </select>
+
+                <select
+                  aria-label="Filter by asset"
+                  value={txAssetFilter}
+                  onChange={(e) =>
+                    setTxAssetFilter(e.target.value as TxAssetFilter)
+                  }
+                  className="h-8 cursor-pointer rounded-lg border border-white/10 bg-[#0E261D] px-2.5 text-[11px] font-semibold text-[#CBD5E1] focus:border-[#D4AF37] focus:outline-none"
+                >
+                  <option value="all">All Assets</option>
+                  <option value="SLNT">SLNT</option>
+                  <option value="SEALGOLD">SEALGOLD</option>
+                </select>
+
+                <div className="relative min-w-[160px] flex-1 sm:max-w-[220px]">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3B8]" />
+                  <input
+                    type="text"
+                    value={txSearchQuery}
+                    onChange={(e) => setTxSearchQuery(e.target.value)}
+                    placeholder="Search txid..."
+                    aria-label="Search transactions by txid"
+                    className="h-8 w-full rounded-lg border border-white/10 bg-[#0E261D] pr-7 pl-8 font-mono text-[11px] text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D4AF37] focus:outline-none"
+                  />
+                  {txSearchQuery && (
+                    <button
+                      type="button"
+                      aria-label="Clear search"
+                      onClick={() => setTxSearchQuery("")}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-[#94A3B8] hover:text-[#F8FAFC]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+
+                {hasActiveTxFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTxTypeFilter("all");
+                      setTxStatusFilter("all");
+                      setTxAssetFilter("all");
+                      setTxSearchQuery("");
+                    }}
+                    className="cursor-pointer rounded-lg border border-white/10 px-2.5 py-1 text-[11px] font-semibold text-[#F3E5AB] hover:border-[#D4AF37]/50"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="mt-4 space-y-2.5">
-            {!explorerState || explorerState.transactions.length === 0 ? (
+            {hasInitialSyncFailure ? (
+              <div className="flex flex-col items-center gap-3 rounded-2xl border border-[#F59E0B]/35 bg-[#2A1D0B]/70 p-8 text-center text-xs text-[#FDE68A]">
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="h-4 w-4 text-[#F59E0B]" />
+                  <span>Unable to reach SealNet Explorer — Retry</span>
+                </div>
+                {effectiveExplorerError && (
+                  <p className="text-[11px] text-[#FDE68A]/80">
+                    {effectiveExplorerError}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void refreshExplorer(true)}
+                  disabled={isSyncingAny}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#D4AF37] px-5 py-2 text-xs font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B] disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${manualRefreshing ? "animate-spin" : ""}`}
+                  />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : showInitialLoadingProgress ? (
+              <div className="rounded-2xl border border-white/10 bg-[#081913] p-8">
+                <div className="mx-auto max-w-md space-y-3 text-center">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[#F8FAFC]">
+                      Loading recent transactions...
+                    </span>
+                    <span className="font-mono text-[#F3E5AB] tabular-nums">
+                      {activeProgress && activeProgress.total > 0
+                        ? `${activeProgress.completed} / ${activeProgress.total} (${progressPercent}%)`
+                        : "Connecting..."}
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progressPercent}
+                    className="h-2.5 w-full overflow-hidden rounded-full border border-white/10 bg-[#06130e]"
+                  >
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[#10B981] to-[#D4AF37] transition-[width] duration-300 ease-out"
+                      style={{ width: `${progressPercent}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Fetching confirmed transfers and validating coinbase maturity...
+                  </p>
+                </div>
+              </div>
+            ) : hasTxDetailFailure ? (
+              <div className="flex flex-col items-center gap-3 rounded-2xl border border-[#F59E0B]/35 bg-[#2A1D0B]/70 p-8 text-center text-xs text-[#FDE68A]">
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="h-4 w-4 text-[#F59E0B]" />
+                  <span>Could not load recent transactions — Retry</span>
+                </div>
+                {effectiveExplorerError && (
+                  <p className="text-[11px] text-[#FDE68A]/80">
+                    {effectiveExplorerError}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void refreshExplorer(true)}
+                  disabled={isSyncingAny}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#D4AF37] px-5 py-2 text-xs font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B] disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${manualRefreshing ? "animate-spin" : ""}`}
+                  />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : !explorerState || explorerState.transactions.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-white/10 bg-[#081913] p-8 text-center text-xs text-[#94A3B8]">
-                {loadingExplorer
-                  ? "Checking your recent activity..."
-                  : "No transfers yet. Start mining on your Dashboard to earn your first SLNT coins!"}
+                No transfers yet. Start mining on your Dashboard to earn your first SLNT coins!
+              </div>
+            ) : filteredTransactions.length === 0 ? (
+              <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-white/10 bg-[#081913] p-8 text-center text-xs text-[#94A3B8]">
+                <span>No transactions match your current filters.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTxTypeFilter("all");
+                    setTxStatusFilter("all");
+                    setTxAssetFilter("all");
+                    setTxSearchQuery("");
+                  }}
+                  className="cursor-pointer rounded-full border border-[#D4AF37]/40 bg-[#194232]/70 px-4 py-1.5 text-xs font-bold text-[#F3E5AB] hover:bg-[#194232]"
+                >
+                  Clear Filters
+                </button>
               </div>
             ) : (
-              explorerState.transactions.slice(0, 12).map((tx) => {
+              <>
+                {paginatedTransactions.map((tx) => {
                 const txUrl = buildExplorerQueryUrl(tx.txid);
                 const formattedTime = tx.time
                   ? new Date(tx.time * 1000).toLocaleString()
@@ -1359,7 +1736,69 @@ export function WalletTab({
                     </div>
                   </div>
                 );
-              })
+              })}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-[#94A3B8]">
+                  <span className="font-mono text-[11px] tabular-nums">
+                    Showing{" "}
+                    <strong className="text-[#F8FAFC]">
+                      {(safeTxPage - 1) * TX_PAGE_SIZE + 1}–
+                      {Math.min(
+                        safeTxPage * TX_PAGE_SIZE,
+                        filteredTransactions.length
+                      )}
+                    </strong>{" "}
+                    of{" "}
+                    <strong className="text-[#F8FAFC]">
+                      {filteredTransactions.length}
+                    </strong>{" "}
+                    transactions
+                  </span>
+
+                  {totalTxPages > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setTxPage((p) => Math.max(1, p - 1))}
+                        disabled={safeTxPage <= 1}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-[#081913] px-2.5 text-[11px] font-semibold text-[#CBD5E1] transition-colors hover:border-[#D4AF37]/50 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>Prev</span>
+                      </button>
+
+                      {Array.from({ length: totalTxPages }, (_, i) => i + 1).map(
+                        (pageNum) => (
+                          <button
+                            key={pageNum}
+                            type="button"
+                            onClick={() => setTxPage(pageNum)}
+                            className={`inline-flex h-8 min-w-[32px] cursor-pointer items-center justify-center rounded-lg px-2 font-mono text-[11px] font-bold transition-colors ${
+                              pageNum === safeTxPage
+                                ? "bg-[#D4AF37] text-[#081913]"
+                                : "border border-white/10 bg-[#081913] text-[#CBD5E1] hover:border-[#D4AF37]/40"
+                            }`}
+                          >
+                            {pageNum}
+                          </button>
+                        )
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTxPage((p) => Math.min(totalTxPages, p + 1))
+                        }
+                        disabled={safeTxPage >= totalTxPages}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-[#081913] px-2.5 text-[11px] font-semibold text-[#CBD5E1] transition-colors hover:border-[#D4AF37]/50 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
             )}
           </div>
         </div>
