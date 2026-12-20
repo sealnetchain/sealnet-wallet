@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   Copy,
@@ -18,79 +18,31 @@ interface ShareSealNetModalProps {
   onClose: () => void;
 }
 
-type SharePresetId = "pitch" | "flex" | "short";
-
 const SEALNET_WEBSITE_URL = "https://sealnetchain.tech";
 const SEALNET_EXPLORER_URL = "https://explorer.sealnetchain.tech";
 const SEALNET_DISCORD_URL = "https://discord.gg/DnXQ2NhKxv";
-
-const PRESETS: { id: SharePresetId; label: string }[] = [
-  { id: "pitch", label: "Miner Pitch" },
-  { id: "flex", label: "Live Rig Flex" },
-  { id: "short", label: "Short / X" },
-];
+const DEFAULT_INVITE_MESSAGE =
+  "Mining $SLNT (SealNet) on my GPU — ASIC-resistant KAWPOW, 5 SLNT block rewards, and zero .bat config files. 1-click mining + built-in non-custodial wallet in one app: https://sealnetchain.tech";
 
 function encodeShareParam(value: string): string {
   return encodeURIComponent(value).replace(/'/g, "%27");
 }
 
-function formatGpuLabel(gpuNames: string[]): string {
-  const cleaned = gpuNames
-    .map((n) =>
-      n
-        .replace(/^NVIDIA\s+GeForce\s+/i, "")
-        .replace(/^AMD\s+Radeon\s+/i, "")
-        .trim()
-    )
-    .filter(Boolean);
-  if (cleaned.length === 0) return "GPU";
-  if (cleaned.length === 1) return cleaned[0];
-  return cleaned.join(" + ");
-}
-
-function buildPresetMessage(
-  preset: SharePresetId,
-  isMining: boolean,
-  hashrateMh: number,
-  gpuNames: string[]
-): string {
-  if (preset === "pitch") {
-    return "Mining $SLNT (SealNet) on my GPU — ASIC-resistant KAWPOW, 5 SLNT block rewards, and zero .bat config files. 1-click mining + built-in non-custodial wallet in one app: https://sealnetchain.tech";
-  }
-  if (preset === "flex") {
-    const gpuLabel = formatGpuLabel(gpuNames);
-    if (isMining && hashrateMh > 0) {
-      return `Pulling ${hashrateMh.toFixed(2)} MH/s on my ${gpuLabel} mining $SLNT with 1 click on SealNet Desktop (KAWPOW + built-in wallet). Try it out: https://sealnetchain.tech`;
-    }
-    return `Mining $SLNT on my ${gpuLabel} with 1 click on SealNet Desktop — KAWPOW + built-in non-custodial wallet. Try it out: https://sealnetchain.tech`;
-  }
-  return "Mining $SLNT with 1 click on SealNet Desktop — ASIC-resistant KAWPOW GPU mining + non-custodial wallet out of the box. https://sealnetchain.tech #SLNT #KAWPOW #GPUMining";
-}
-
 export function ShareSealNetModal({
   open,
-  isMining,
-  hashrateMh,
-  gpuNames,
   onClose,
 }: ShareSealNetModalProps) {
-  const [preset, setPreset] = useState<SharePresetId>("pitch");
   const [customMessage, setCustomMessage] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<
     "website" | "explorer" | "discord" | "message" | null
   >(null);
 
-  const activeTemplate = useMemo(
-    () => buildPresetMessage(preset, isMining, hashrateMh, gpuNames),
-    [preset, isMining, hashrateMh, gpuNames]
-  );
-
-  const message = customMessage ?? activeTemplate;
-  const isEdited = customMessage !== null && customMessage !== activeTemplate;
+  const message = customMessage ?? DEFAULT_INVITE_MESSAGE;
+  const isEdited =
+    customMessage !== null && customMessage !== DEFAULT_INVITE_MESSAGE;
 
   useEffect(() => {
     if (!open) return;
-    setPreset("pitch");
     setCustomMessage(null);
     setCopiedKey(null);
 
@@ -118,11 +70,6 @@ export function ShareSealNetModal({
     } catch {
       // Ignore clipboard permission errors
     }
-  }
-
-  function handleSelectPreset(nextPreset: SharePresetId) {
-    setPreset(nextPreset);
-    setCustomMessage(null);
   }
 
   const encodedUrl = encodeShareParam(SEALNET_WEBSITE_URL);
@@ -270,7 +217,7 @@ export function ShareSealNetModal({
           </div>
         </div>
 
-        {/* Preset Tabs + Editable Message Box */}
+        {/* Editable Message Box */}
         <div className="mt-4">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
@@ -287,33 +234,6 @@ export function ShareSealNetModal({
                 <span>Reset</span>
               </button>
             )}
-          </div>
-
-          {/* 3-Tab Segmented Selector */}
-          <div
-            role="tablist"
-            aria-label="Invite message presets"
-            className="mt-2 grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-[#081913] p-1"
-          >
-            {PRESETS.map((item) => {
-              const active = preset === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => handleSelectPreset(item.id)}
-                  className={`cursor-pointer rounded-lg py-1.5 text-xs font-bold transition-colors ${
-                    active
-                      ? "bg-[#F59E0B] text-[#081913]"
-                      : "text-[#CBD5E1] hover:text-[#F8FAFC]"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
           </div>
 
           {/* Editable Textarea */}

@@ -45,27 +45,70 @@ export function generateMnemonic12(): string {
   return generateMnemonic(wordlist, 128);
 }
 
-export function validateMnemonicPhrase(phrase: string): boolean {
-  const normalized = normalizeMnemonic(phrase);
-  const words = normalized.split(" ");
-  if (words.length !== 12 && words.length !== 24) {
-    return false;
-  }
-  return validateMnemonic(normalized, wordlist);
+const BIP39_WORD_SET = new Set(wordlist);
+
+export interface MnemonicDiagnostic {
+  valid: boolean;
+  normalized: string;
+  error?: string;
 }
 
 export function normalizeMnemonic(phrase: string): string {
   return phrase.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+export function diagnoseMnemonicPhrase(phrase: string): MnemonicDiagnostic {
+  const normalized = normalizeMnemonic(phrase);
+  if (!normalized) {
+    return {
+      valid: false,
+      normalized,
+      error: "Enter your 12 or 24 BIP-39 recovery words.",
+    };
+  }
+  const words = normalized.split(" ");
+  if (words.length !== 12 && words.length !== 24) {
+    return {
+      valid: false,
+      normalized,
+      error: `Recovery phrase must contain 12 or 24 words (found ${words.length}).`,
+    };
+  }
+  const unknownWords = words.filter((w) => !BIP39_WORD_SET.has(w));
+  if (unknownWords.length > 0) {
+    const sample = unknownWords.slice(0, 3).join(", ");
+    return {
+      valid: false,
+      normalized,
+      error: `Unknown recovery word(s): ${sample}. Please check spelling.`,
+    };
+  }
+  if (!validateMnemonic(normalized, wordlist)) {
+    return {
+      valid: false,
+      normalized,
+      error:
+        "Invalid recovery phrase checksum. One or more words may be out of order or mistyped.",
+    };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateMnemonicPhrase(phrase: string): boolean {
+  return diagnoseMnemonicPhrase(phrase).valid;
+}
+
 export function deriveWalletFromMnemonic(
   mnemonic: string,
   derivationPath = DEFAULT_CONFIG.network.derivationPath
 ): DerivedWallet {
-  const normalized = normalizeMnemonic(mnemonic);
-  if (!validateMnemonic(normalized, wordlist)) {
-    throw new Error("Invalid BIP39 recovery phrase. Please check all words.");
+  const check = diagnoseMnemonicPhrase(mnemonic);
+  if (!check.valid) {
+    throw new Error(
+      check.error || "Invalid BIP39 recovery phrase. Please check all words."
+    );
   }
+  const normalized = check.normalized;
 
   const seed = mnemonicToSeedSync(normalized);
   const root = HDKey.fromMasterSeed(seed);

@@ -28,7 +28,6 @@ import {
 } from "./lib/config";
 import {
   decryptWalletSecret,
-  exportEncryptedBackupToFile,
   readEncryptedVault,
   tryKeychainPassword,
   type EncryptedVault,
@@ -97,8 +96,10 @@ const PREVIEW_SAMPLE_GPUS: GpuDevice[] = [
 export function App() {
   const [activeView, setActiveView] = useState<NavView>("dashboard");
   const [transferFocus, setTransferFocus] = useState<
-    "all" | "send" | "receive" | "activity"
+    "all" | "send" | "receive" | "activity" | "backup"
   >("all");
+  const [restoreJsonRequestNonce, setRestoreJsonRequestNonce] = useState(0);
+  const [exportBackupRequestNonce, setExportBackupRequestNonce] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [config, setConfig] = useState<SealNetAppConfig>(() => loadConfig());
@@ -1325,23 +1326,11 @@ export function App() {
     explorerState?.balanceSlnt,
   ]);
 
-  async function handleExportUsbBackupFromDock() {
-    const vault = storedVault || (await readEncryptedVault());
-    if (!vault) {
-      setActiveView("transfer");
-      return;
-    }
-    try {
-      const res = await exportEncryptedBackupToFile(vault);
-      if (res.saved) {
-        showToast(
-          res.path
-            ? `Cold backup saved: ${res.path}`
-            : "Encrypted USB backup exported"
-        );
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Backup export failed");
+  function handleExportUsbBackupFromDock() {
+    setTransferFocus("backup");
+    setActiveView("transfer");
+    if (storedVault || activeWallet) {
+      setExportBackupRequestNonce((n) => n + 1);
     }
   }
 
@@ -1573,12 +1562,16 @@ export function App() {
               focusSection={
                 activeView === "activity"
                   ? "activity"
-                  : transferFocus === "receive"
-                    ? "receive"
-                    : transferFocus === "send"
-                      ? "send"
-                      : "all"
+                  : transferFocus === "backup"
+                    ? "backup"
+                    : transferFocus === "receive"
+                      ? "receive"
+                      : transferFocus === "send"
+                        ? "send"
+                        : "all"
               }
+              restoreJsonRequestNonce={restoreJsonRequestNonce}
+              exportBackupRequestNonce={exportBackupRequestNonce}
               onWalletUnlocked={(wallet) => {
                 if (wallet) {
                   setWalletManuallyLocked(false);
@@ -1627,6 +1620,12 @@ export function App() {
           handleDismissWelcome();
           setTransferFocus("all");
           setActiveView("transfer");
+        }}
+        onRestoreBackupJson={() => {
+          handleDismissWelcome();
+          setTransferFocus("all");
+          setActiveView("transfer");
+          setRestoreJsonRequestNonce((n) => n + 1);
         }}
         onDismiss={handleDismissWelcome}
       />

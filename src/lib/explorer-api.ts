@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { SealNetAppConfig } from "./config";
 import { SATOSHIS_PER_COIN } from "./sealnet-network";
-import type { ExplorerUtxo } from "./tx-builder";
+import { isAssetScriptHex, type ExplorerUtxo } from "./tx-builder";
 
 export interface AssetBalanceItem {
   name: string;
@@ -153,6 +153,16 @@ async function smartHttp(
 function deriveKawpowNetHashMh(difficulty: number, blockTimeSec = 60): number {
   if (!Number.isFinite(difficulty) || difficulty <= 0) return 0;
   return (difficulty * 4294967296) / blockTimeSec / 1_000_000;
+}
+
+export function formatDynamicHashrateFromMh(mh: number): string {
+  if (!Number.isFinite(mh) || mh <= 0) return "—";
+  if (mh >= 1_000_000_000) return `${(mh / 1_000_000_000).toFixed(2)} PH/s`;
+  if (mh >= 1_000_000) return `${(mh / 1_000_000).toFixed(2)} TH/s`;
+  if (mh >= 1_000) return `${(mh / 1_000).toFixed(2)} GH/s`;
+  if (mh >= 1) return `${mh.toFixed(2)} MH/s`;
+  if (mh >= 0.001) return `${(mh * 1_000).toFixed(2)} kH/s`;
+  return `${Math.round(mh * 1_000_000)} H/s`;
 }
 
 const WEBSITE_NETWORK_STATS_URL = "https://www.sealnetchain.tech/api/network-stats";
@@ -655,6 +665,8 @@ export interface WalletAddressSnapshot {
   sealgoldBalance: number;
   assetBalances: AssetBalanceItem[];
   txidsNewestFirst: string[];
+  directUtxos?: ExplorerUtxo[];
+  utxoEndpointAvailable?: boolean;
   blockHeight: number;
   lastSyncedAt: string;
   error?: string;
@@ -672,6 +684,8 @@ export function buildWalletExplorerStateFromTxs(params: {
   txidsNewestFirst: string[];
   resolvedTxMap: Map<string, CachedTxEntry>;
   previousTransactions?: WalletTxHistoryItem[];
+  directUtxos?: ExplorerUtxo[];
+  utxoEndpointAvailable?: boolean;
 }): WalletExplorerState {
   const {
     address,
@@ -685,6 +699,8 @@ export function buildWalletExplorerStateFromTxs(params: {
     txidsNewestFirst,
     resolvedTxMap,
     previousTransactions = [],
+    directUtxos,
+    utxoEndpointAvailable = false,
   } = params;
 
   const previousTxMap = new Map<string, WalletTxHistoryItem>();
@@ -888,9 +904,50 @@ export function buildWalletExplorerStateFromTxs(params: {
     .slice(0, MAX_DISPLAY_TRANSACTIONS)
     .map((entry) => entry.item);
 
-  const utxos = candidateUtxos.filter(
-    (u) => !spentKeys.has(`${u.txid}:${u.outputIndex}`)
+  const hydratedUnspentUtxos = candidateUtxos.filter(
+    (u) =>
+      !spentKeys.has(`${u.txid}:${u.outputIndex}`) &&
+      (Boolean(u.assetName) || !isAssetScriptHex(u.script))
   );
+
+  let utxos: ExplorerUtxo[];
+  if (utxoEndpointAvailable && Array.isArray(directUtxos)) {
+    const directAssetKeys = new Set<string>();
+    utxos = [];
+    for (const u of directUtxos) {
+      if (!u.assetName && isAssetScriptHex(u.script)) {
+        continue;
+      }
+      const recomputedConf =
+        u.height > 0 && blockHeight >= u.height
+          ? Math.max(0, blockHeight - u.height + 1)
+          : u.confirmations ?? 0;
+      let isCoinbase = u.isCoinbase;
+      if (!u.assetName && typeof isCoinbase !== "boolean") {
+        const cachedEntry = resolvedTxMap.get(u.txid);
+        if (cachedEntry) {
+          isCoinbase = Boolean(cachedEntry.detail.vin?.[0]?.coinbase);
+        }
+      }
+      if (u.assetName) {
+        directAssetKeys.add(`${u.txid}:${u.outputIndex}`);
+      }
+      utxos.push({
+        ...u,
+        confirmations: recomputedConf,
+        isCoinbase: Boolean(isCoinbase),
+      });
+    }
+    if (directAssetKeys.size === 0) {
+      for (const assetUtxo of hydratedUnspentUtxos) {
+        if (assetUtxo.assetName) {
+          utxos.push(assetUtxo);
+        }
+      }
+    }
+  } else {
+    utxos = hydratedUnspentUtxos;
+  }
 
   const immatureCoinbaseSlnt = Number(
     utxos
@@ -955,6 +1012,11 @@ export async function fetchWalletAddressSnapshot(
     "/api/search/{address}",
     { address }
   );
+  const utxosUrl = buildUrl(
+    config.endpoints.explorerBaseUrl,
+    "/api/address/{address}/utxos",
+    { address }
+  );
   const overviewUrl = buildUrl(
     config.endpoints.explorerBaseUrl,
     "/api/overview",
@@ -980,8 +1042,9 @@ export async function fetchWalletAddressSnapshot(
       return first;
     };
 
-    const [searchAttempt, overviewRes] = await Promise.all([
+    const [searchAttempt, utxosRes, overviewRes] = await Promise.all([
       fetchSearchWithRetry(),
+      smartHttp(utxosUrl).catch(() => null),
       overviewPromise,
     ]);
     const searchRes = searchAttempt.res;
@@ -993,6 +1056,126 @@ export async function fetchWalletAddressSnapshot(
         blockHeight = Number(ov.height ?? ov.blocks ?? 0) || 0;
       } catch {
         // Ignore
+      }
+    }
+
+    let directUtxos: ExplorerUtxo[] | undefined;
+    let utxoEndpointAvailable = false;
+    if (utxosRes?.ok) {
+      try {
+        const utxoJson = JSON.parse(utxosRes.body) as {
+          height?: number;
+          utxos?: Array<{
+            address?: string;
+            txid?: string;
+            outputIndex?: number;
+            script?: string;
+            satoshis?: number;
+            height?: number;
+            confirmations?: number;
+            isCoinbase?: boolean;
+            assetName?: string;
+            amount?: number;
+          }>;
+          assetUtxos?: Array<{
+            address?: string;
+            txid?: string;
+            outputIndex?: number;
+            script?: string;
+            satoshis?: number;
+            height?: number;
+            confirmations?: number;
+            isCoinbase?: boolean;
+            assetName?: string;
+            amount?: number;
+          }>;
+        };
+
+        const utxoTip = Number(utxoJson.height ?? 0) || 0;
+        if (utxoTip > blockHeight) {
+          blockHeight = utxoTip;
+        }
+
+        if (Array.isArray(utxoJson.utxos)) {
+          const parsedUtxos: ExplorerUtxo[] = [];
+          for (const item of utxoJson.utxos) {
+            const txid = typeof item.txid === "string" ? item.txid : "";
+            const script = typeof item.script === "string" ? item.script : "";
+            const outputIndex = Number(item.outputIndex ?? -1);
+            const satoshis = Math.round(Number(item.satoshis ?? 0));
+            const height = Number(item.height ?? 0) || 0;
+            const confirmations =
+              height > 0 && blockHeight >= height
+                ? Math.max(0, blockHeight - height + 1)
+                : Number(item.confirmations ?? 0) || 0;
+            if (
+              !txid ||
+              !Number.isInteger(outputIndex) ||
+              outputIndex < 0 ||
+              item.assetName ||
+              isAssetScriptHex(script) ||
+              !Number.isSafeInteger(satoshis) ||
+              satoshis <= 0
+            ) {
+              continue;
+            }
+            parsedUtxos.push({
+              address: item.address || address,
+              txid,
+              outputIndex,
+              script,
+              satoshis,
+              height,
+              confirmations,
+              isCoinbase:
+                typeof item.isCoinbase === "boolean"
+                  ? item.isCoinbase
+                  : undefined,
+            });
+          }
+
+          if (Array.isArray(utxoJson.assetUtxos)) {
+            for (const item of utxoJson.assetUtxos) {
+              const txid = typeof item.txid === "string" ? item.txid : "";
+              const assetName =
+                typeof item.assetName === "string" ? item.assetName : "";
+              const outputIndex = Number(item.outputIndex ?? -1);
+              const amount = Number(item.amount ?? 0);
+              const height = Number(item.height ?? 0) || 0;
+              const confirmations =
+                height > 0 && blockHeight >= height
+                  ? Math.max(0, blockHeight - height + 1)
+                  : Number(item.confirmations ?? 0) || 0;
+              if (
+                !txid ||
+                !assetName ||
+                !Number.isInteger(outputIndex) ||
+                outputIndex < 0 ||
+                !Number.isFinite(amount) ||
+                amount <= 0
+              ) {
+                continue;
+              }
+              parsedUtxos.push({
+                address: item.address || address,
+                txid,
+                outputIndex,
+                script: typeof item.script === "string" ? item.script : "",
+                satoshis: 0,
+                height,
+                confirmations,
+                isCoinbase: false,
+                assetName,
+                amount,
+              });
+            }
+          }
+
+          directUtxos = parsedUtxos;
+          utxoEndpointAvailable = true;
+        }
+      } catch {
+        // Fall back to existing txid-scan UTXO discovery if payload is malformed
       }
     }
 
@@ -1043,6 +1226,8 @@ export async function fetchWalletAddressSnapshot(
         sealgoldBalance: Number(sealgoldEntry?.balance ?? 0),
         assetBalances,
         txidsNewestFirst,
+        directUtxos,
+        utxoEndpointAvailable,
         blockHeight,
         lastSyncedAt: new Date().toISOString(),
       };
@@ -1218,6 +1403,8 @@ export async function hydrateWalletTransactions(
     txidsNewestFirst: snapshot.txidsNewestFirst,
     resolvedTxMap,
     previousTransactions: prevTxs,
+    directUtxos: snapshot.directUtxos,
+    utxoEndpointAvailable: snapshot.utxoEndpointAvailable,
   });
 
   if (snapshot.txidsNewestFirst.length > 0 && hydrated.transactions.length === 0) {
@@ -1258,11 +1445,37 @@ export async function broadcastSignedTransaction(
 
   if (!res.ok) {
     let msg = `Broadcast failed (HTTP ${res.status})`;
+    let parsedJsonError: string | null = null;
     try {
       const parsed = JSON.parse(res.body) as { error?: string; message?: string };
-      msg = parsed.error || parsed.message || msg;
+      if (parsed.error || parsed.message) {
+        parsedJsonError = String(parsed.error || parsed.message);
+      }
     } catch {
-      if (res.body) msg = res.body.slice(0, 180);
+      // Non-JSON response
+    }
+
+    if (parsedJsonError) {
+      msg = parsedJsonError;
+    } else {
+      const trimmedBody = (res.body || "").trim();
+      const looksLikeHtml =
+        trimmedBody.startsWith("<") ||
+        /<(?:!doctype|html|head|body|title|h1|pre)\b/i.test(trimmedBody);
+
+      if (looksLikeHtml || !trimmedBody) {
+        if (res.status === 404) {
+          msg =
+            "Transaction broadcast endpoint is unavailable on the explorer (HTTP 404). Please try again shortly.";
+        } else if (res.status === 429) {
+          msg =
+            "Too many broadcast requests. Please wait a minute and try again.";
+        } else if (res.status >= 500) {
+          msg = `Explorer server returned HTTP ${res.status} while broadcasting. Please try again shortly.`;
+        }
+      } else {
+        msg = trimmedBody.replace(/\s+/g, " ").slice(0, 180);
+      }
     }
     throw new Error(msg);
   }

@@ -185,3 +185,8 @@ body {
 .sealnet-animations-paused .animate-pulse {
   animation-play-state: paused !important;
 }
+
+.sealnet-no-native-reveal::-ms-reveal,
+.sealnet-no-native-reveal::-ms-clear {
+  display: none;
+}

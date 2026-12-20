@@ -32,8 +32,10 @@ import {
   decryptWalletSecret,
   encryptWalletSecret,
   exportEncryptedBackupToFile,
+  parseEncryptedBackupDocument,
   persistEncryptedVault,
   readEncryptedVault,
+  restoreFromEncryptedBackupJson,
   tryKeychainPassword,
   type EncryptedVault,
 } from "../lib/crypto-vault";
@@ -52,6 +54,7 @@ import {
 import {
   deriveWalletFromMnemonic,
   deriveWalletFromWif,
+  diagnoseMnemonicPhrase,
   generateMnemonic12,
   isValidSealNetAddress,
   normalizeMnemonic,
@@ -60,10 +63,11 @@ import {
   type DerivedWallet,
 } from "../lib/sealnet-network";
 import {
+  MAX_SLNT_INPUTS_PER_TX,
   buildAndSignAssetTransaction,
   buildAndSignSlntTransaction,
   estimateMaxSendableSlnt,
-  type SignedTransactionResult,
+  inspectSlntSpendableSummary,
 } from "../lib/tx-builder";
 
 export interface ActiveWalletSession {
@@ -80,7 +84,9 @@ interface WalletTabProps {
   config: SealNetAppConfig;
   activeWallet: ActiveWalletSession | null;
   manuallyLocked?: boolean;
-  focusSection?: "all" | "send" | "receive" | "activity";
+  focusSection?: "all" | "send" | "receive" | "activity" | "backup";
+  restoreJsonRequestNonce?: number;
+  exportBackupRequestNonce?: number;
   sharedExplorerState?: WalletExplorerState | null;
   sharedExplorerError?: string | null;
   hydratingExplorer?: boolean;
@@ -94,7 +100,7 @@ interface WalletTabProps {
 }
 
 type OnboardingView = "choose" | "create-show" | "create-verify" | "import";
-type ImportMode = "mnemonic" | "wif";
+type ImportMode = "mnemonic" | "wif" | "json";
 type FeeTier = "low" | "normal" | "fast";
 
 function truncateAddressMiddle(address: string, head = 6, tail = 6): string {
@@ -113,6 +119,8 @@ export function WalletTab({
   activeWallet,
   manuallyLocked = false,
   focusSection = "all",
+  restoreJsonRequestNonce = 0,
+  exportBackupRequestNonce = 0,
   sharedExplorerState = null,
   sharedExplorerError = null,
   hydratingExplorer = false,
@@ -142,6 +150,9 @@ export function WalletTab({
   const [importSecret, setImportSecret] = useState("");
   const [importPassword, setImportPassword] = useState("");
   const [importPasswordConfirm, setImportPasswordConfirm] = useState("");
+  const [backupJsonContent, setBackupJsonContent] = useState("");
+  const [backupFileName, setBackupFileName] = useState<string | null>(null);
+  const [backupUnlockPassword, setBackupUnlockPassword] = useState("");
 
   // Unlock state
   const [unlockPassword, setUnlockPassword] = useState("");
@@ -152,7 +163,9 @@ export function WalletTab({
   const [walletTab, setWalletTab] = useState<WalletSubTab>(() =>
     focusSection === "send" || focusSection === "receive"
       ? "send-receive"
-      : "activity"
+      : focusSection === "backup"
+        ? "backup"
+        : "activity"
   );
   const [explorerState, setExplorerState] = useState<WalletExplorerState | null>(
     () =>
@@ -196,6 +209,10 @@ export function WalletTab({
     if (!activeWallet) {
       setExplorerState(null);
       setLocalExplorerError(null);
+      setPendingTransfer(null);
+      setTransferPassword("");
+      setShowTransferPassword(false);
+      setTransferModalError(null);
       return;
     }
     if (sharedExplorerState && sharedExplorerState.address === activeWallet.address) {
@@ -217,6 +234,8 @@ export function WalletTab({
       setWalletTab("send-receive");
     } else if (focusSection === "activity") {
       setWalletTab("activity");
+    } else if (focusSection === "backup") {
+      setWalletTab("backup");
     }
   }, [focusSection]);
 
@@ -225,7 +244,26 @@ export function WalletTab({
   const [recipient, setRecipient] = useState("");
   const [amountInput, setAmountInput] = useState("");
   const [feeTier, setFeeTier] = useState<FeeTier>("normal");
-  const [signedTx, setSignedTx] = useState<SignedTransactionResult | null>(null);
+  const [pendingTransfer, setPendingTransfer] = useState<{
+    asset: string;
+    toAddress: string;
+    amountSent: number;
+    feeRate: number;
+    feeSlnt: number;
+    inputCount: number;
+    sizeBytes: number;
+  } | null>(null);
+  const [transferPassword, setTransferPassword] = useState("");
+  const [showTransferPassword, setShowTransferPassword] = useState(false);
+  const [transferModalError, setTransferModalError] = useState<string | null>(null);
+  const [broadcastReceipt, setBroadcastReceipt] = useState<{
+    txid: string;
+    asset: string;
+    amountSent: number;
+    toAddress: string;
+    feeSlnt: number;
+  } | null>(null);
+  const [copiedBroadcastTxId, setCopiedBroadcastTxId] = useState(false);
   const [txError, setTxError] = useState<string | null>(null);
   const [broadcastBusy, setBroadcastBusy] = useState(false);
   const [broadcastResult, setBroadcastResult] = useState<string | null>(null);
@@ -242,7 +280,40 @@ export function WalletTab({
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
   const [usbExportMsg, setUsbExportMsg] = useState<string | null>(null);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportPasswordInput, setExportPasswordInput] = useState("");
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [restoreBackupDialogOpen, setRestoreBackupDialogOpen] = useState(false);
+  const [restoreBackupJson, setRestoreBackupJson] = useState("");
+  const [restoreBackupFileName, setRestoreBackupFileName] = useState<string | null>(null);
+  const [restoreBackupPassword, setRestoreBackupPassword] = useState("");
+  const [restoreBackupError, setRestoreBackupError] = useState<string | null>(null);
+  const [restoreBackupBusy, setRestoreBackupBusy] = useState(false);
+  const lastRestoreNonceRef = useRef(restoreJsonRequestNonce);
+  const lastExportNonceRef = useRef(exportBackupRequestNonce);
   const hasAttemptedAutoUnlockRef = useRef(false);
+
+  useEffect(() => {
+    if (restoreJsonRequestNonce > lastRestoreNonceRef.current) {
+      lastRestoreNonceRef.current = restoreJsonRequestNonce;
+      setAuthError(null);
+      setImportMode("json");
+      setView("import");
+    }
+  }, [restoreJsonRequestNonce]);
+
+  useEffect(() => {
+    if (exportBackupRequestNonce > lastExportNonceRef.current) {
+      lastExportNonceRef.current = exportBackupRequestNonce;
+      if (activeWallet) {
+        setWalletTab("backup");
+        setExportPasswordInput("");
+        setExportError(null);
+        setExportDialogOpen(true);
+      }
+    }
+  }, [exportBackupRequestNonce, activeWallet]);
 
   // Automatically re-hide revealed recovery secrets on lock or tab switch
   useEffect(() => {
@@ -351,9 +422,50 @@ export function WalletTab({
     [draftMnemonic]
   );
 
+  const importMnemonicDiagnostic = useMemo(() => {
+    if (importMode !== "mnemonic" || !importSecret.trim()) return null;
+    return diagnoseMnemonicPhrase(importSecret);
+  }, [importMode, importSecret]);
+
+  const onboardingBackupPreview = useMemo(() => {
+    if (!backupJsonContent.trim()) return null;
+    try {
+      const parsed = parseEncryptedBackupDocument(backupJsonContent);
+      return {
+        valid: true as const,
+        address: parsed.vault.address,
+        network: parsed.backup?.network ?? "SealNet Mainnet",
+        schemaVersion: parsed.backup?.schemaVersion ?? parsed.vault.version,
+      };
+    } catch (err) {
+      return {
+        valid: false as const,
+        error: err instanceof Error ? err.message : "Invalid backup file.",
+      };
+    }
+  }, [backupJsonContent]);
+
+  const modalBackupPreview = useMemo(() => {
+    if (!restoreBackupJson.trim()) return null;
+    try {
+      const parsed = parseEncryptedBackupDocument(restoreBackupJson);
+      return {
+        valid: true as const,
+        address: parsed.vault.address,
+        network: parsed.backup?.network ?? "SealNet Mainnet",
+        schemaVersion: parsed.backup?.schemaVersion ?? parsed.vault.version,
+      };
+    } catch (err) {
+      return {
+        valid: false as const,
+        error: err instanceof Error ? err.message : "Invalid backup file.",
+      };
+    }
+  }, [restoreBackupJson]);
+
   const importPreviewWallet = useMemo<DerivedWallet | null>(() => {
     const trimmed = importSecret.trim();
-    if (!trimmed) return null;
+    if (!trimmed || importMode === "json") return null;
     try {
       if (importMode === "mnemonic") {
         if (!validateMnemonicPhrase(trimmed)) return null;
@@ -467,9 +579,83 @@ export function WalletTab({
     }
   }
 
+  async function readBackupFileSelection(
+    file: File | undefined,
+    onLoaded: (content: string, name: string) => void,
+    onFail: (msg: string) => void
+  ) {
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      onFail("Backup file exceeds maximum supported size (256 KB).");
+      return;
+    }
+    try {
+      const text = await file.text();
+      onLoaded(text, file.name);
+    } catch {
+      onFail("Could not read selected backup file.");
+    }
+  }
+
   async function handleImportWallet(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
+
+    if (importMode === "json") {
+      if (!backupJsonContent.trim()) {
+        setAuthError("Select a .sealnet-backup.json file first.");
+        return;
+      }
+      if (!backupUnlockPassword) {
+        setAuthError("Enter the password that protects this backup file.");
+        return;
+      }
+
+      setAuthBusy(true);
+      try {
+        // Non-destructive: parse, decrypt, and verify address completely in memory before touching local state
+        const restored = await restoreFromEncryptedBackupJson(
+          backupJsonContent,
+          backupUnlockPassword
+        );
+        const freshLocalVault = await encryptWalletSecret(
+          {
+            kind: restored.wallet.kind,
+            secret: restored.wallet.secret,
+            address: restored.wallet.address,
+            derivationPath: restored.wallet.derivationPath,
+          },
+          backupUnlockPassword
+        );
+        await persistEncryptedVault(
+          freshLocalVault,
+          rememberKeychain,
+          backupUnlockPassword
+        );
+        setStoredVault(freshLocalVault);
+        onVaultChanged?.(freshLocalVault);
+        onWalletUnlocked({
+          address: restored.wallet.address,
+          wif: restored.wallet.wif,
+          kind: restored.wallet.kind,
+          secret: restored.wallet.secret,
+          derivationPath: restored.wallet.derivationPath,
+        });
+        setBackupJsonContent("");
+        setBackupFileName(null);
+        setBackupUnlockPassword("");
+        setView("choose");
+      } catch (err) {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : "Could not decrypt or verify encrypted backup file."
+        );
+      } finally {
+        setAuthBusy(false);
+      }
+      return;
+    }
 
     if (importPassword.length < 6) {
       setAuthError("Password must be at least 6 characters.");
@@ -651,24 +837,119 @@ export function WalletTab({
     }
   }
 
-  async function handleExportUsbBackup() {
-    setUsbExportMsg(null);
+  function openVerifiedBackupExport() {
+    setExportError(null);
+    setExportPasswordInput("");
+    setExportDialogOpen(true);
+  }
+
+  async function handleConfirmExportBackup(e: React.FormEvent) {
+    e.preventDefault();
+    setExportError(null);
+    if (!activeWallet) return;
+    if (!exportPasswordInput) {
+      setExportError("Enter your current wallet password to encrypt & verify.");
+      return;
+    }
     const vaultToExport = storedVault || (await readEncryptedVault());
-    if (!vaultToExport) return;
+    if (!vaultToExport) {
+      setExportError("Local encrypted vault could not be loaded.");
+      return;
+    }
+
+    setExportBusy(true);
     try {
-      const res = await exportEncryptedBackupToFile(vaultToExport);
+      const res = await exportEncryptedBackupToFile(vaultToExport, {
+        password: exportPasswordInput,
+        expectedAddress: activeWallet.address,
+      });
       if (res.saved) {
         setUsbExportMsg(
           res.path
-            ? `Cold backup saved to: ${res.path}`
-            : "Encrypted backup exported successfully."
+            ? `Verified & saved encrypted backup to: ${res.path}`
+            : "Verified & exported encrypted backup successfully."
         );
+        setExportDialogOpen(false);
+        setExportPasswordInput("");
       }
     } catch (err) {
-      setUsbExportMsg(
-        err instanceof Error ? err.message : "Could not export backup."
+      setExportError(
+        err instanceof Error ? err.message : "Backup export verification failed."
       );
+    } finally {
+      setExportBusy(false);
     }
+  }
+
+  async function handleConfirmRestoreFromBackupModal(e: React.FormEvent) {
+    e.preventDefault();
+    setRestoreBackupError(null);
+    if (!restoreBackupJson.trim()) {
+      setRestoreBackupError("Select a .sealnet-backup.json file first.");
+      return;
+    }
+    if (!restoreBackupPassword) {
+      setRestoreBackupError("Enter the password for this backup file.");
+      return;
+    }
+
+    setRestoreBackupBusy(true);
+    try {
+      // Non-destructive: validate schema, decrypt, and verify re-derived address BEFORE altering local vault
+      const restored = await restoreFromEncryptedBackupJson(
+        restoreBackupJson,
+        restoreBackupPassword
+      );
+      const freshVault = await encryptWalletSecret(
+        {
+          kind: restored.wallet.kind,
+          secret: restored.wallet.secret,
+          address: restored.wallet.address,
+          derivationPath: restored.wallet.derivationPath,
+        },
+        restoreBackupPassword
+      );
+      await persistEncryptedVault(
+        freshVault,
+        rememberKeychain,
+        restoreBackupPassword
+      );
+      setStoredVault(freshVault);
+      onVaultChanged?.(freshVault);
+      setExplorerState(null);
+      onExplorerStateChanged?.(null);
+      onWalletUnlocked({
+        address: restored.wallet.address,
+        wif: restored.wallet.wif,
+        kind: restored.wallet.kind,
+        secret: restored.wallet.secret,
+        derivationPath: restored.wallet.derivationPath,
+      });
+      setRestoreBackupDialogOpen(false);
+      setRestoreBackupJson("");
+      setRestoreBackupFileName(null);
+      setRestoreBackupPassword("");
+      setUsbExportMsg(
+        `Restored and verified wallet ${truncateAddressMiddle(restored.wallet.address)} from backup.`
+      );
+    } catch (err) {
+      setRestoreBackupError(
+        err instanceof Error
+          ? err.message
+          : "Backup verification failed. Your existing wallet was left untouched."
+      );
+    } finally {
+      setRestoreBackupBusy(false);
+    }
+  }
+
+  function clearPendingTransferModal() {
+    setPendingTransfer(null);
+    setBroadcastReceipt(null);
+    setCopiedBroadcastTxId(false);
+    setTransferPassword("");
+    setShowTransferPassword(false);
+    setTransferModalError(null);
   }
 
   function handlePrepareSend(e: React.FormEvent) {
@@ -676,7 +957,7 @@ export function WalletTab({
     if (!activeWallet) return;
     setTxError(null);
     setBroadcastResult(null);
-    setSignedTx(null);
+    clearPendingTransferModal();
 
     try {
       const amount = Number(amountInput);
@@ -704,7 +985,15 @@ export function WalletTab({
               wif: activeWallet.wif,
               feeRateSatPerByte: feeRate,
             });
-      setSignedTx(built);
+      setPendingTransfer({
+        asset: built.asset,
+        toAddress: built.toAddress,
+        amountSent: built.amountSent,
+        feeRate,
+        feeSlnt: built.feeSlnt,
+        inputCount: built.inputCount,
+        sizeBytes: built.sizeBytes,
+      });
     } catch (err) {
       const rawMsg =
         err instanceof Error ? err.message : "Could not prepare transfer.";
@@ -724,19 +1013,134 @@ export function WalletTab({
     }
   }
 
-  async function handleConfirmBroadcast() {
-    if (!signedTx) return;
+  async function handleConfirmBroadcast(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pendingTransfer || !activeWallet) return;
+    setTransferModalError(null);
+
+    if (!transferPassword) {
+      setTransferModalError("Enter your wallet password to authorize this transfer.");
+      return;
+    }
+
     setBroadcastBusy(true);
-    setTxError(null);
     try {
-      const res = await broadcastSignedTransaction(signedTx.rawHex, config);
+      const vaultToVerify = storedVault || (await readEncryptedVault());
+      if (!vaultToVerify) {
+        setTransferModalError("Encrypted wallet vault not found on this device.");
+        return;
+      }
+
+      let plain;
+      try {
+        plain = await decryptWalletSecret(vaultToVerify, transferPassword);
+      } catch {
+        setTransferModalError("Incorrect wallet password. Please try again.");
+        return;
+      }
+
+      const derived =
+        plain.kind === "mnemonic"
+          ? deriveWalletFromMnemonic(plain.secret, plain.derivationPath)
+          : deriveWalletFromWif(plain.secret);
+
+      if (derived.address !== activeWallet.address) {
+        setTransferModalError(
+          "Verified vault address does not match the active wallet."
+        );
+        return;
+      }
+
+      const utxos = explorerState?.utxos ?? [];
+      const signed =
+        pendingTransfer.asset === "SLNT"
+          ? buildAndSignSlntTransaction({
+              utxos,
+              fromAddress: derived.address,
+              toAddress: pendingTransfer.toAddress,
+              amountSlnt: pendingTransfer.amountSent,
+              wif: derived.wif,
+              feeRateSatPerByte: pendingTransfer.feeRate,
+            })
+          : buildAndSignAssetTransaction({
+              utxos,
+              fromAddress: derived.address,
+              toAddress: pendingTransfer.toAddress,
+              assetName: config.network.secondaryAsset,
+              amountAsset: pendingTransfer.amountSent,
+              wif: derived.wif,
+              feeRateSatPerByte: pendingTransfer.feeRate,
+            });
+
+      const res = await broadcastSignedTransaction(signed.rawHex, config);
+      const receipt = {
+        txid: res.txid,
+        asset: pendingTransfer.asset,
+        amountSent: pendingTransfer.amountSent,
+        toAddress: pendingTransfer.toAddress,
+        feeSlnt: pendingTransfer.feeSlnt,
+      };
+
+      const optimisticTx = {
+        txid: res.txid,
+        time: Math.floor(Date.now() / 1000),
+        confirmations: 0,
+        slntDelta:
+          pendingTransfer.asset === "SLNT"
+            ? Number(
+                (-(pendingTransfer.amountSent + pendingTransfer.feeSlnt)).toFixed(
+                  8
+                )
+              )
+            : Number((-pendingTransfer.feeSlnt).toFixed(8)),
+        assetDeltas:
+          pendingTransfer.asset !== "SLNT"
+            ? [
+                {
+                  name: config.network.secondaryAsset,
+                  delta: -pendingTransfer.amountSent,
+                },
+              ]
+            : undefined,
+        kind: "Sent",
+      };
+
+      const baseState = explorerState ?? {
+        address: activeWallet.address,
+        balanceSlnt: 0,
+        receivedSlnt: 0,
+        sentSlnt: 0,
+        sealgoldBalance: 0,
+        assetBalances: [],
+        utxos: [],
+        transactions: [],
+        txCount: 0,
+        blockHeight: 0,
+        explorerReachable: true,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      const optimisticState: WalletExplorerState = {
+        ...baseState,
+        txCount: Math.max(baseState.txCount, baseState.transactions.length) + 1,
+        transactions: [
+          optimisticTx,
+          ...baseState.transactions.filter((t) => t.txid !== res.txid),
+        ],
+      };
+      setExplorerState((prev) => mergeWalletExplorerState(prev, optimisticState));
+      onExplorerStateChanged?.(optimisticState);
+
       setBroadcastResult(res.txid);
-      setSignedTx(null);
+      setPendingTransfer(null);
+      setTransferPassword("");
+      setShowTransferPassword(false);
+      setTransferModalError(null);
+      setBroadcastReceipt(receipt);
       setAmountInput("");
       setRecipient("");
       void refreshExplorer();
     } catch (err) {
-      setTxError(
+      setTransferModalError(
         err instanceof Error ? err.message : "Could not send right now."
       );
     } finally {
@@ -871,22 +1275,41 @@ export function WalletTab({
                   Restore Existing Wallet
                 </h2>
                 <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                  Bring back an existing SealNet wallet using your 12 or 24
-                  backup words, or a saved private key.
+                  Bring back an existing SealNet wallet using a saved{" "}
+                  <code className="font-mono text-[#F3E5AB]">
+                    .sealnet-backup.json
+                  </code>{" "}
+                  file, your 12 or 24 backup words, or a private key.
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthError(null);
-                  setView("import");
-                }}
-                className="mt-7 inline-flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#10B981]/40 bg-[#194232]/60 px-6 text-sm font-bold text-[#F8FAFC] transition-colors hover:bg-[#194232]"
-              >
-                <Upload className="h-4 w-4 text-[#10B981]" />
-                <span>Restore Saved Wallet</span>
-              </button>
+              <div className="mt-7 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setImportMode("json");
+                    setView("import");
+                  }}
+                  className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#D4AF37]/45 bg-[#194232] px-5 text-xs font-extrabold text-[#F3E5AB] transition-colors hover:bg-[#1f523e]"
+                >
+                  <HardDriveDownload className="h-4 w-4 text-[#D4AF37]" />
+                  <span>Restore from Encrypted Backup (.json)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setImportMode("mnemonic");
+                    setView("import");
+                  }}
+                  className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#10B981]/40 bg-[#194232]/50 px-5 text-xs font-bold text-[#F8FAFC] transition-colors hover:bg-[#194232]"
+                >
+                  <Upload className="h-4 w-4 text-[#10B981]" />
+                  <span>Restore with 12 Words / Private Key</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -1052,16 +1475,6 @@ export function WalletTab({
               <span>Keep me signed in on this Windows/Linux user account</span>
             </label>
 
-            <label className="mt-4 flex cursor-pointer items-center gap-2.5 text-xs text-[#CBD5E1]">
-              <input
-                type="checkbox"
-                checked={rememberKeychain}
-                onChange={(e) => setRememberKeychain(e.target.checked)}
-                className="h-4 w-4 accent-[#10B981]"
-              />
-              <span>Keep me signed in on this Windows/Linux user account</span>
-            </label>
-
             {authError && (
               <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
@@ -1102,10 +1515,11 @@ export function WalletTab({
               </button>
             </div>
 
-            <div className="mt-4 inline-flex rounded-full border border-white/10 bg-[#081913] p-1">
+            <div className="mt-4 inline-flex flex-wrap rounded-full border border-white/10 bg-[#081913] p-1">
               <button
                 type="button"
                 onClick={() => {
+                  setAuthError(null);
                   setImportMode("mnemonic");
                   setImportSecret("");
                 }}
@@ -1120,6 +1534,7 @@ export function WalletTab({
               <button
                 type="button"
                 onClick={() => {
+                  setAuthError(null);
                   setImportMode("wif");
                   setImportSecret("");
                 }}
@@ -1131,69 +1546,166 @@ export function WalletTab({
               >
                 Private Key (WIF)
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setImportMode("json");
+                }}
+                className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-semibold ${
+                  importMode === "json"
+                    ? "bg-[#194232] text-[#F3E5AB]"
+                    : "text-[#94A3B8]"
+                }`}
+              >
+                Encrypted Backup (.json)
+              </button>
             </div>
 
-            <div className="mt-4">
-              <label className="block text-xs font-semibold text-[#CBD5E1]">
-                {importMode === "mnemonic"
-                  ? "Enter your 12 or 24 backup words separated by spaces"
-                  : "Paste your SealNet private key (WIF)"}
-              </label>
-              <textarea
-                rows={importMode === "mnemonic" ? 3 : 2}
-                required
-                spellCheck={false}
-                value={importSecret}
-                onChange={(e) => setImportSecret(e.target.value)}
-                placeholder={
-                  importMode === "mnemonic"
-                    ? "word1 word2 word3 ... word12"
-                    : "L... or K..."
-                }
-                className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#081913] p-3 font-mono text-xs text-[#F3E5AB] focus:border-[#D4AF37] focus:outline-none"
-              />
-            </div>
+            {importMode === "json" ? (
+              <div className="mt-4 space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#CBD5E1]">
+                    Select your `.sealnet-backup.json` file
+                  </label>
+                  <input
+                    type="file"
+                    accept=".json,.sealnet-backup.json,application/json"
+                    onChange={(e) => {
+                      setAuthError(null);
+                      void readBackupFileSelection(
+                        e.target.files?.[0],
+                        (text, name) => {
+                          setBackupJsonContent(text);
+                          setBackupFileName(name);
+                        },
+                        (msg) => setAuthError(msg)
+                      );
+                    }}
+                    className="mt-1.5 block w-full cursor-pointer rounded-xl border border-dashed border-[#D4AF37]/40 bg-[#081913] px-3.5 py-3 text-xs text-[#F3E5AB] file:mr-3 file:cursor-pointer file:rounded-full file:border-0 file:bg-[#194232] file:px-3.5 file:py-1.5 file:text-xs file:font-semibold file:text-[#F3E5AB]"
+                  />
+                  {backupFileName && (
+                    <p className="mt-1.5 font-mono text-[11px] text-[#94A3B8]">
+                      Selected: {backupFileName}
+                    </p>
+                  )}
+                </div>
 
-            {importPreviewWallet && (
-              <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#10B981]/30 bg-[#10B981]/10 px-3.5 py-2 text-xs text-[#10B981]">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>
-                  Wallet found:{" "}
-                  <code className="font-mono font-bold">
-                    {importPreviewWallet.address}
-                  </code>
-                </span>
+                {onboardingBackupPreview && (
+                  <div
+                    className={`flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                      onboardingBackupPreview.valid
+                        ? "border-[#10B981]/30 bg-[#10B981]/10 text-[#10B981]"
+                        : "border-red-400/30 bg-red-500/10 text-red-200"
+                    }`}
+                  >
+                    {onboardingBackupPreview.valid ? (
+                      <>
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>
+                          Backup verified (Schema v
+                          {onboardingBackupPreview.schemaVersion} ·{" "}
+                          {onboardingBackupPreview.network}):{" "}
+                          <code className="font-mono font-bold">
+                            {onboardingBackupPreview.address}
+                          </code>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+                        <span>{onboardingBackupPreview.error}</span>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#CBD5E1]">
+                    Backup Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={backupUnlockPassword}
+                    onChange={(e) => setBackupUnlockPassword(e.target.value)}
+                    placeholder="Enter the password used when exporting this backup"
+                    className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                  />
+                </div>
               </div>
+            ) : (
+              <>
+                <div className="mt-4">
+                  <label className="block text-xs font-semibold text-[#CBD5E1]">
+                    {importMode === "mnemonic"
+                      ? "Enter your 12 or 24 backup words separated by spaces"
+                      : "Paste your SealNet private key (WIF)"}
+                  </label>
+                  <textarea
+                    rows={importMode === "mnemonic" ? 3 : 2}
+                    required
+                    spellCheck={false}
+                    value={importSecret}
+                    onChange={(e) => setImportSecret(e.target.value)}
+                    placeholder={
+                      importMode === "mnemonic"
+                        ? "word1 word2 word3 ... word12"
+                        : "L... or K..."
+                    }
+                    className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#081913] p-3 font-mono text-xs text-[#F3E5AB] focus:border-[#D4AF37] focus:outline-none"
+                  />
+                </div>
+
+                {importMnemonicDiagnostic && !importMnemonicDiagnostic.valid && (
+                  <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2 text-xs text-[#F3E5AB]">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+                    <span>{importMnemonicDiagnostic.error}</span>
+                  </div>
+                )}
+
+                {importPreviewWallet && (
+                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#10B981]/30 bg-[#10B981]/10 px-3.5 py-2 text-xs text-[#10B981]">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>
+                      Wallet found:{" "}
+                      <code className="font-mono font-bold">
+                        {importPreviewWallet.address}
+                      </code>
+                    </span>
+                  </div>
+                )}
+
+                <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#CBD5E1]">
+                      Wallet Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={importPassword}
+                      onChange={(e) => setImportPassword(e.target.value)}
+                      className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#CBD5E1]">
+                      Confirm Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={importPasswordConfirm}
+                      onChange={(e) => setImportPasswordConfirm(e.target.value)}
+                      className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </>
             )}
-
-            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-semibold text-[#CBD5E1]">
-                  Wallet Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={importPassword}
-                  onChange={(e) => setImportPassword(e.target.value)}
-                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#CBD5E1]">
-                  Confirm Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={importPasswordConfirm}
-                  onChange={(e) => setImportPasswordConfirm(e.target.value)}
-                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
-                />
-              </div>
-            </div>
 
             <label className="mt-4 flex cursor-pointer items-center gap-2.5 text-xs text-[#CBD5E1]">
               <input
@@ -1262,8 +1774,16 @@ export function WalletTab({
         )
       : 12;
   const explorerRootUrl = config.endpoints.explorerBaseUrl.replace(/\/+$/, "");
-  const buildExplorerQueryUrl = (query: string) =>
-    `${explorerRootUrl}/?q=${encodeURIComponent(query)}`;
+  const activeFeeRate =
+    FEE_TIERS.find((f) => f.id === feeTier)?.satPerByte ??
+    config.network.defaultFeeRateSatPerByte;
+  const slntSpendableSummary = inspectSlntSpendableSummary(
+    explorerState?.utxos ?? [],
+    activeFeeRate
+  );
+
+  const buildExplorerTxUrl = (txid: string) =>
+    `${explorerRootUrl}/tx/${encodeURIComponent(txid)}`;
 
   async function handleCopyTxId(txid: string) {
     try {
@@ -1428,19 +1948,14 @@ export function WalletTab({
               )}
             </div>
 
-            <a
-              href={explorerRootUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => {
-                e.preventDefault();
-                void openExternalUrl(explorerRootUrl);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#194232]/70 px-4 py-1.5 text-xs font-bold text-[#F3E5AB] transition-colors hover:bg-[#194232]"
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(explorerRootUrl)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#194232]/70 px-4 py-1.5 text-xs font-bold text-[#F3E5AB] transition-colors hover:bg-[#194232]"
             >
               <span>Open Block Explorer</span>
               <ArrowUpRight className="h-3.5 w-3.5 text-[#D4AF37]" />
-            </a>
+            </button>
           </div>
 
           {hasLoadedTransactions && (
@@ -1643,7 +2158,7 @@ export function WalletTab({
             ) : (
               <>
                 {paginatedTransactions.map((tx) => {
-                const txUrl = buildExplorerQueryUrl(tx.txid);
+                const txUrl = buildExplorerTxUrl(tx.txid);
                 const formattedTime = tx.time
                   ? new Date(tx.time * 1000).toLocaleString()
                   : "Recent";
@@ -1663,20 +2178,15 @@ export function WalletTab({
                       </div>
 
                       <div className="mt-1 flex items-center gap-2">
-                        <a
-                          href={txUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            void openExternalUrl(txUrl);
-                          }}
-                          title="Open SealNet Block Explorer"
-                          className="inline-flex min-w-0 items-center gap-1 font-mono text-[11px] text-[#CBD5E1] hover:text-[#D4AF37] hover:underline"
+                        <button
+                          type="button"
+                          onClick={() => void openExternalUrl(txUrl)}
+                          title="View transaction in SealNet Block Explorer"
+                          className="inline-flex min-w-0 cursor-pointer items-center gap-1 font-mono text-[11px] text-[#CBD5E1] hover:text-[#D4AF37] hover:underline"
                         >
                           <span className="truncate">{tx.txid}</span>
                           <ArrowUpRight className="h-3 w-3 shrink-0 text-[#D4AF37]" />
-                        </a>
+                        </button>
 
                         <button
                           type="button"
@@ -1823,7 +2333,7 @@ export function WalletTab({
                     type="button"
                     onClick={() => {
                       setSendAsset(asset);
-                      setSignedTx(null);
+                      clearPendingTransferModal();
                       setTxError(null);
                     }}
                     className={`cursor-pointer rounded-full px-3 py-1 font-semibold ${
@@ -1878,7 +2388,7 @@ export function WalletTab({
                   value={recipient}
                   onChange={(e) => {
                     setRecipient(e.target.value);
-                    setSignedTx(null);
+                    clearPendingTransferModal();
                     setTxError(null);
                   }}
                   placeholder="Paste S... wallet address"
@@ -1894,25 +2404,24 @@ export function WalletTab({
                   <button
                     type="button"
                     onClick={() => {
-                      const feeRate =
-                        FEE_TIERS.find((f) => f.id === feeTier)?.satPerByte ??
-                        config.network.defaultFeeRateSatPerByte;
                       if (sendAsset === "SLNT") {
                         const utxos = explorerState?.utxos ?? [];
                         const maxSend =
                           utxos.length > 0
-                            ? estimateMaxSendableSlnt(utxos, feeRate)
+                            ? estimateMaxSendableSlnt(utxos, activeFeeRate)
                             : Math.max(0, Number((slntBal - 0.001).toFixed(8)));
                         setAmountInput(String(maxSend));
                       } else {
                         setAmountInput(String(sealgoldBal));
                       }
-                      setSignedTx(null);
+                      clearPendingTransferModal();
                       setTxError(null);
                     }}
                     className="cursor-pointer text-[11px] font-semibold text-[#10B981] hover:underline"
                   >
-                    Send Max
+                    {sendAsset === "SLNT" && slntSpendableSummary.isChunked
+                      ? "Send Max Chunk"
+                      : "Send Max"}
                   </button>
                 </div>
                 <input
@@ -1923,12 +2432,30 @@ export function WalletTab({
                   value={amountInput}
                   onChange={(e) => {
                     setAmountInput(e.target.value);
-                    setSignedTx(null);
+                    clearPendingTransferModal();
                     setTxError(null);
                   }}
                   placeholder="0.00"
                   className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
                 />
+                {sendAsset === "SLNT" && slntSpendableSummary.isChunked && (
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#CBD5E1]/90">
+                    {slntSpendableSummary.spendableUtxoCount.toLocaleString()}{" "}
+                    spendable UTXOs (
+                    {slntSpendableSummary.totalSpendableSlnt.toFixed(4)} SLNT).
+                    Single-tx cap is {MAX_SLNT_INPUTS_PER_TX} inputs (~100 KB):
+                    max{" "}
+                    <strong className="font-mono text-[#10B981]">
+                      {slntSpendableSummary.maxSingleTxSlnt.toFixed(8)} SLNT
+                    </strong>{" "}
+                    per batch (est. fee{" "}
+                    <strong className="font-mono text-[#F3E5AB]">
+                      {slntSpendableSummary.estimatedChunkFeeSlnt.toFixed(6)}{" "}
+                      SLNT
+                    </strong>
+                    ).
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1942,7 +2469,7 @@ export function WalletTab({
                       type="button"
                       onClick={() => {
                         setFeeTier(tier.id);
-                        setSignedTx(null);
+                        clearPendingTransferModal();
                         setTxError(null);
                       }}
                       className={`cursor-pointer rounded-xl border px-2.5 py-2 text-center text-[11px] font-semibold transition-colors ${
@@ -1975,72 +2502,42 @@ export function WalletTab({
               </div>
             )}
 
-            {signedTx && (
-              <div className="mt-4 space-y-3 rounded-2xl border border-[#10B981]/30 bg-[#081913] p-4">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-[#10B981]">
-                    Confirm Transfer
-                  </span>
-                  <span className="text-[#94A3B8]">
-                    Fee: {signedTx.feeSlnt.toFixed(6)} SLNT
-                  </span>
-                </div>
-                <div className="text-xs text-[#CBD5E1]">
-                  Sending{" "}
-                  <strong className="text-[#F8FAFC]">
-                    {signedTx.amountSent}{" "}
-                    {signedTx.asset === "SLNT" ? "SLNT" : "SealGold"}
-                  </strong>{" "}
-                  to{" "}
-                  <code className="font-mono text-[#F3E5AB]">
-                    {signedTx.toAddress.slice(0, 10)}...
-                    {signedTx.toAddress.slice(-6)}
-                  </code>
-                </div>
-
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSignedTx(null)}
-                    className="cursor-pointer rounded-full border border-white/10 px-4 py-1.5 text-xs text-[#94A3B8] hover:text-[#F8FAFC]"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={broadcastBusy}
-                    onClick={() => void handleConfirmBroadcast()}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#10B981] px-5 py-1.5 text-xs font-bold text-[#081913] hover:bg-[#34D399] disabled:opacity-60"
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    <span>
-                      {broadcastBusy ? "Sending..." : "Confirm & Send"}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-
             {broadcastResult && (
-              <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3.5 py-2.5 text-xs text-[#10B981]">
-                <span className="truncate font-medium">
-                  Transfer sent! ID: {broadcastResult.slice(0, 14)}...
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3.5 py-2.5 text-xs text-[#10B981]">
+                <span className="truncate font-mono font-medium">
+                  Broadcasted: {broadcastResult.slice(0, 14)}...
                 </span>
-                <a
-                  href={buildExplorerQueryUrl(broadcastResult)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    void openExternalUrl(
-                      buildExplorerQueryUrl(broadcastResult)
-                    );
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 font-semibold hover:underline"
-                >
-                  <span>Explorer</span>
-                  <ArrowUpRight className="h-3 w-3" />
-                </a>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyText(broadcastResult, setCopiedBroadcastTxId);
+                    }}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-semibold text-[#F3E5AB] hover:underline"
+                  >
+                    {copiedBroadcastTxId ? (
+                      <>
+                        <Check className="h-3 w-3 text-[#10B981]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Copy TXID</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void openExternalUrl(buildExplorerTxUrl(broadcastResult))
+                    }
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-semibold hover:underline"
+                  >
+                    <span>View in Explorer</span>
+                    <ArrowUpRight className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -2126,14 +2623,31 @@ export function WalletTab({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleExportUsbBackup()}
-              className="mt-6 inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#D4AF37]/45 bg-[#194232] px-5 text-xs font-extrabold text-[#F3E5AB] transition-colors hover:bg-[#1f523e]"
-            >
-              <HardDriveDownload className="h-4 w-4 text-[#D4AF37]" />
-              <span>Export Encrypted Backup to USB / File</span>
-            </button>
+            <div className="mt-6 space-y-2.5">
+              <button
+                type="button"
+                onClick={openVerifiedBackupExport}
+                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#D4AF37]/45 bg-[#194232] px-5 text-xs font-extrabold text-[#F3E5AB] transition-colors hover:bg-[#1f523e]"
+              >
+                <HardDriveDownload className="h-4 w-4 text-[#D4AF37]" />
+                <span>Export Encrypted Backup to USB / File</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setRestoreBackupError(null);
+                  setRestoreBackupPassword("");
+                  setRestoreBackupJson("");
+                  setRestoreBackupFileName(null);
+                  setRestoreBackupDialogOpen(true);
+                }}
+                className="inline-flex h-9 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#10B981]/35 bg-[#081913] px-5 text-xs font-semibold text-[#CBD5E1] transition-colors hover:border-[#10B981]/60 hover:text-[#10B981]"
+              >
+                <Upload className="h-3.5 w-3.5 text-[#10B981]" />
+                <span>Restore from Encrypted Backup (.json)</span>
+              </button>
+            </div>
           </div>
 
           {/* Recovery Words & Wallet Lock */}
@@ -2215,6 +2729,455 @@ export function WalletTab({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Password-Confirmed Transfer Authorization & Broadcast Receipt Modal */}
+      {(pendingTransfer || broadcastReceipt) && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-transfer-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          {broadcastReceipt ? (
+            <div className="w-full max-w-md rounded-2xl border border-[#10B981]/40 bg-[#0E261D] p-6 shadow-2xl">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <CheckCircle2 className="h-5 w-5 text-[#10B981]" />
+                  <h3
+                    id="confirm-transfer-title"
+                    className="text-base font-semibold text-[#F8FAFC]"
+                  >
+                    Transaction Broadcasted
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={clearPendingTransferModal}
+                  aria-label="Close transaction receipt"
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/10 text-[#94A3B8] hover:text-[#F8FAFC]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]">
+                Sent{" "}
+                <strong className="font-mono text-[#F8FAFC]">
+                  {broadcastReceipt.amountSent}{" "}
+                  {broadcastReceipt.asset === "SLNT" ? "SLNT" : "SealGold"}
+                </strong>{" "}
+                to{" "}
+                <span className="font-mono text-[#F3E5AB]">
+                  {truncateAddressMiddle(broadcastReceipt.toAddress, 8, 6)}
+                </span>{" "}
+                (Fee: {broadcastReceipt.feeSlnt.toFixed(6)} SLNT). Added to{" "}
+                <strong className="text-[#10B981]">Activity → Sent</strong> as
+                Pending.
+              </p>
+
+              <div className="mt-4 rounded-xl border border-white/10 bg-[#081913] p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                  Transaction ID (TXID)
+                </div>
+                <div className="mt-1 break-all font-mono text-xs font-semibold text-[#F3E5AB]">
+                  {broadcastReceipt.txid}
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        broadcastReceipt.txid,
+                        setCopiedBroadcastTxId
+                      )
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-[#081913] px-4 py-2 text-xs font-semibold text-[#F8FAFC] hover:border-[#D4AF37]/50"
+                  >
+                    {copiedBroadcastTxId ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#10B981]" />
+                        <span>Copied!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5 text-[#D4AF37]" />
+                        <span>Copy TXID</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void openExternalUrl(
+                        buildExplorerTxUrl(broadcastReceipt.txid)
+                      )
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#D4AF37]/45 bg-[#194232] px-4 py-2 text-xs font-bold text-[#F3E5AB] hover:bg-[#1f523e]"
+                  >
+                    <span>View in Explorer</span>
+                    <ArrowUpRight className="h-3.5 w-3.5 text-[#D4AF37]" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={clearPendingTransferModal}
+                  className="cursor-pointer rounded-full bg-[#10B981] px-5 py-2 text-xs font-extrabold text-[#081913] hover:bg-[#34D399]"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          ) : pendingTransfer ? (
+            <form
+              onSubmit={handleConfirmBroadcast}
+              className="w-full max-w-md rounded-2xl border border-[#10B981]/35 bg-[#0E261D] p-6 shadow-2xl"
+            >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <Send className="h-5 w-5 text-[#D4AF37]" />
+                <h3
+                  id="confirm-transfer-title"
+                  className="text-base font-semibold text-[#F8FAFC]"
+                >
+                  Confirm Transfer
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={broadcastBusy}
+                onClick={clearPendingTransferModal}
+                aria-label="Cancel transfer"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/10 text-[#94A3B8] hover:text-[#F8FAFC] disabled:opacity-50"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2.5 rounded-xl border border-white/10 bg-[#081913] p-4 text-xs">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                  Send To
+                </div>
+                <div className="mt-1 break-all font-mono text-xs font-semibold text-[#F3E5AB]">
+                  {pendingTransfer.toAddress}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 border-t border-white/[0.07] pt-2.5">
+                <span className="text-[#94A3B8]">Amount</span>
+                <span className="font-mono font-bold text-[#F8FAFC]">
+                  {pendingTransfer.amountSent}{" "}
+                  {pendingTransfer.asset === "SLNT" ? "SLNT" : "SealGold"}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[#94A3B8]">Network Fee</span>
+                <span className="font-mono text-[11px] font-semibold text-[#F3E5AB]">
+                  Fee: {pendingTransfer.feeSlnt.toFixed(6)} SLNT (
+                  {pendingTransfer.inputCount} input
+                  {pendingTransfer.inputCount === 1 ? "" : "s"} ·{" "}
+                  {(pendingTransfer.sizeBytes / 1024).toFixed(1)} KB)
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 border-t border-white/[0.07] pt-2.5">
+                <span className="font-semibold text-[#CBD5E1]">
+                  Total Deducted
+                </span>
+                <span className="font-mono font-extrabold text-[#10B981]">
+                  {pendingTransfer.asset === "SLNT"
+                    ? `${Number(
+                        (
+                          pendingTransfer.amountSent + pendingTransfer.feeSlnt
+                        ).toFixed(8)
+                      ).toLocaleString("en-US", {
+                        minimumFractionDigits: 4,
+                        maximumFractionDigits: 8,
+                      })} SLNT`
+                    : `${pendingTransfer.amountSent} SealGold + ${pendingTransfer.feeSlnt.toFixed(6)} SLNT fee`}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-4">
+              <label
+                htmlFor="confirm-transfer-password"
+                className="block text-xs font-semibold text-[#CBD5E1]"
+              >
+                Wallet Password
+              </label>
+              <div className="relative mt-1.5">
+                <input
+                  id="confirm-transfer-password"
+                  type={showTransferPassword ? "text" : "password"}
+                  required
+                  autoFocus
+                  disabled={broadcastBusy}
+                  value={transferPassword}
+                  onChange={(e) => {
+                    setTransferPassword(e.target.value);
+                    if (transferModalError) setTransferModalError(null);
+                  }}
+                  placeholder="Enter wallet password to sign & send..."
+                  className="sealnet-no-native-reveal h-10 w-full rounded-xl border border-white/15 bg-[#081913] pr-10 pl-3 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  disabled={broadcastBusy}
+                  onClick={() => setShowTransferPassword((s) => !s)}
+                  aria-label={
+                    showTransferPassword ? "Hide password" : "Show password"
+                  }
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-[#94A3B8] hover:text-[#F8FAFC] disabled:opacity-50"
+                >
+                  {showTransferPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {transferModalError && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{transferModalError}</span>
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={broadcastBusy}
+                onClick={clearPendingTransferModal}
+                className="cursor-pointer rounded-full border border-white/15 px-4 py-2 text-xs font-semibold text-[#CBD5E1] hover:text-[#F8FAFC] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={broadcastBusy}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#10B981] px-5 py-2 text-xs font-extrabold text-[#081913] hover:bg-[#34D399] disabled:opacity-60"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>
+                  {broadcastBusy ? "Verifying & Sending..." : "Confirm & Send"}
+                </span>
+              </button>
+            </div>
+          </form>
+          ) : null}
+        </div>
+      )}
+
+      {/* Password-Verified Encrypted USB / File Export Modal */}
+      {exportDialogOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="export-backup-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <form
+            onSubmit={handleConfirmExportBackup}
+            className="w-full max-w-md rounded-2xl border border-[#D4AF37]/35 bg-[#0E261D] p-6 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5">
+              <HardDriveDownload className="h-5 w-5 text-[#D4AF37]" />
+              <h3
+                id="export-backup-title"
+                className="text-base font-semibold text-[#F8FAFC]"
+              >
+                Verify Password &amp; Export Encrypted Backup
+              </h3>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]">
+              We re-encrypt with a fresh salt &amp; IV, flush to disk/USB, and
+              read back the file to decrypt and verify your SealNet address
+              before confirming success.
+            </p>
+            <div className="mt-4">
+              <label
+                htmlFor="export-password-input"
+                className="block text-xs font-semibold text-[#CBD5E1]"
+              >
+                Current Wallet Password
+              </label>
+              <input
+                id="export-password-input"
+                type="password"
+                autoFocus
+                value={exportPasswordInput}
+                onChange={(e) => setExportPasswordInput(e.target.value)}
+                placeholder="Enter wallet password..."
+                className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#081913] px-3 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+              />
+            </div>
+            {exportError && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{exportError}</span>
+              </div>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setExportDialogOpen(false);
+                  setExportPasswordInput("");
+                  setExportError(null);
+                }}
+                className="cursor-pointer rounded-full border border-white/15 px-4 py-2 text-xs font-semibold text-[#CBD5E1] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={exportBusy}
+                className="cursor-pointer rounded-full bg-[#D4AF37] px-5 py-2 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B] disabled:opacity-60"
+              >
+                {exportBusy ? "Exporting & Verifying..." : "Export & Verify"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Non-Destructive Restore from Encrypted Backup (.json) Modal */}
+      {restoreBackupDialogOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="restore-backup-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <form
+            onSubmit={handleConfirmRestoreFromBackupModal}
+            className="w-full max-w-md rounded-2xl border border-[#10B981]/35 bg-[#0E261D] p-6 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5">
+              <Upload className="h-5 w-5 text-[#10B981]" />
+              <h3
+                id="restore-backup-modal-title"
+                className="text-base font-semibold text-[#F8FAFC]"
+              >
+                Restore from Encrypted Backup (.json)
+              </h3>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]">
+              The selected backup is parsed, decrypted, and verified against its
+              SealNet address in memory before modifying your local wallet.
+            </p>
+            <div className="mt-4">
+              <label className="block text-xs font-semibold text-[#CBD5E1]">
+                Backup File (.sealnet-backup.json)
+              </label>
+              <input
+                type="file"
+                accept=".json,.sealnet-backup.json,application/json"
+                onChange={(e) => {
+                  setRestoreBackupError(null);
+                  void readBackupFileSelection(
+                    e.target.files?.[0],
+                    (text, name) => {
+                      setRestoreBackupJson(text);
+                      setRestoreBackupFileName(name);
+                    },
+                    (msg) => setRestoreBackupError(msg)
+                  );
+                }}
+                className="mt-1.5 block w-full cursor-pointer rounded-xl border border-dashed border-[#D4AF37]/40 bg-[#081913] px-3 py-2.5 text-xs text-[#F3E5AB] file:mr-3 file:cursor-pointer file:rounded-full file:border-0 file:bg-[#194232] file:px-3 file:py-1 file:text-xs file:font-semibold file:text-[#F3E5AB]"
+              />
+              {restoreBackupFileName && (
+                <p className="mt-1 font-mono text-[11px] text-[#94A3B8]">
+                  Selected: {restoreBackupFileName}
+                </p>
+              )}
+            </div>
+
+            {modalBackupPreview && (
+              <div
+                className={`mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${
+                  modalBackupPreview.valid
+                    ? "border-[#10B981]/30 bg-[#10B981]/10 text-[#10B981]"
+                    : "border-red-400/30 bg-red-500/10 text-red-200"
+                }`}
+              >
+                {modalBackupPreview.valid ? (
+                  <>
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="break-all">
+                      Valid v{modalBackupPreview.schemaVersion} backup for{" "}
+                      <code className="font-mono font-bold">
+                        {modalBackupPreview.address}
+                      </code>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+                    <span>{modalBackupPreview.error}</span>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="mt-4">
+              <label
+                htmlFor="restore-backup-password"
+                className="block text-xs font-semibold text-[#CBD5E1]"
+              >
+                Backup File Password
+              </label>
+              <input
+                id="restore-backup-password"
+                type="password"
+                value={restoreBackupPassword}
+                onChange={(e) => setRestoreBackupPassword(e.target.value)}
+                placeholder="Enter password protecting this backup..."
+                className="mt-1.5 h-10 w-full rounded-xl border border-white/15 bg-[#081913] px-3 text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+              />
+            </div>
+
+            {restoreBackupError && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-red-300" />
+                <span>{restoreBackupError}</span>
+              </div>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setRestoreBackupDialogOpen(false);
+                  setRestoreBackupPassword("");
+                  setRestoreBackupError(null);
+                }}
+                className="cursor-pointer rounded-full border border-white/15 px-4 py-2 text-xs font-semibold text-[#CBD5E1] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={restoreBackupBusy}
+                className="cursor-pointer rounded-full bg-[#10B981] px-5 py-2 text-xs font-extrabold text-[#081913] hover:bg-[#34D399] disabled:opacity-60"
+              >
+                {restoreBackupBusy
+                  ? "Verifying & Restoring..."
+                  : "Verify & Restore Wallet"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

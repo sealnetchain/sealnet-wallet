@@ -22,6 +22,37 @@ export interface ExplorerUtxo {
 }
 
 export const COINBASE_MATURITY_BLOCKS = 100;
+export const MAX_SLNT_INPUTS_PER_TX = 550;
+
+export function isAssetScriptHex(scriptHex?: string): boolean {
+  if (
+    typeof scriptHex !== "string" ||
+    !scriptHex ||
+    scriptHex.length % 2 !== 0 ||
+    !/^[0-9a-fA-F]+$/.test(scriptHex)
+  ) {
+    return false;
+  }
+  const buf = Buffer.from(scriptHex, "hex");
+  let i = 0;
+  while (i < buf.length) {
+    const op = buf[i++];
+    if (op === OP_RVN_ASSET) return true;
+    if (op >= 0x01 && op <= 0x4b) {
+      i += op;
+    } else if (op === 0x4c) {
+      if (i >= buf.length) return false;
+      i += 1 + buf[i];
+    } else if (op === 0x4d) {
+      if (i + 1 >= buf.length) return false;
+      i += 2 + buf.readUInt16LE(i);
+    } else if (op === 0x4e) {
+      if (i + 3 >= buf.length) return false;
+      i += 4 + buf.readUInt32LE(i);
+    }
+  }
+  return false;
+}
 
 function isUtxoSpendable(utxo: ExplorerUtxo): boolean {
   if (typeof utxo.confirmations === "number" && utxo.confirmations < 1) {
@@ -128,25 +159,69 @@ export function estimateTxSize(
   return inputCount * 148 + outputsBytes + 10;
 }
 
+export interface SlntSpendableSummary {
+  spendableUtxoCount: number;
+  chunkInputCount: number;
+  totalSpendableSlnt: number;
+  maxSingleTxSlnt: number;
+  estimatedChunkFeeSlnt: number;
+  estimatedChunkBytes: number;
+  isChunked: boolean;
+}
+
+export function inspectSlntSpendableSummary(
+  utxos: ExplorerUtxo[],
+  feeRateSatPerByte = DEFAULT_CONFIG.network.defaultFeeRateSatPerByte
+): SlntSpendableSummary {
+  const spendable = utxos
+    .filter(
+      (u) =>
+        !u.assetName &&
+        !isAssetScriptHex(u.script) &&
+        Number.isSafeInteger(u.satoshis) &&
+        u.satoshis > 0 &&
+        TXID_HEX_RE.test(u.txid) &&
+        Number.isInteger(u.outputIndex) &&
+        u.outputIndex >= 0 &&
+        isUtxoSpendable(u)
+    )
+    .sort((a, b) => b.satoshis - a.satoshis);
+
+  if (spendable.length === 0) {
+    return {
+      spendableUtxoCount: 0,
+      chunkInputCount: 0,
+      totalSpendableSlnt: 0,
+      maxSingleTxSlnt: 0,
+      estimatedChunkFeeSlnt: 0,
+      estimatedChunkBytes: 0,
+      isChunked: false,
+    };
+  }
+
+  const totalAllSat = spendable.reduce((sum, u) => sum + u.satoshis, 0);
+  const chunk = spendable.slice(0, MAX_SLNT_INPUTS_PER_TX);
+  const chunkTotalSat = chunk.reduce((sum, u) => sum + u.satoshis, 0);
+  const chunkBytes = estimateTxSize(chunk.length, 2);
+  const feeSat = chunkBytes * feeRateSatPerByte;
+  const sendableSat = Math.max(0, chunkTotalSat - feeSat);
+
+  return {
+    spendableUtxoCount: spendable.length,
+    chunkInputCount: chunk.length,
+    totalSpendableSlnt: Number((totalAllSat / SATOSHIS_PER_COIN).toFixed(8)),
+    maxSingleTxSlnt: Number((sendableSat / SATOSHIS_PER_COIN).toFixed(8)),
+    estimatedChunkFeeSlnt: Number((feeSat / SATOSHIS_PER_COIN).toFixed(8)),
+    estimatedChunkBytes: chunkBytes,
+    isChunked: spendable.length > MAX_SLNT_INPUTS_PER_TX,
+  };
+}
+
 export function estimateMaxSendableSlnt(
   utxos: ExplorerUtxo[],
   feeRateSatPerByte = DEFAULT_CONFIG.network.defaultFeeRateSatPerByte
 ): number {
-  const spendable = utxos.filter(
-    (u) =>
-      !u.assetName &&
-      Number.isSafeInteger(u.satoshis) &&
-      u.satoshis > 0 &&
-      TXID_HEX_RE.test(u.txid) &&
-      Number.isInteger(u.outputIndex) &&
-      u.outputIndex >= 0 &&
-      isUtxoSpendable(u)
-  );
-  if (spendable.length === 0) return 0;
-  const totalSat = spendable.reduce((sum, u) => sum + u.satoshis, 0);
-  const feeSat = estimateTxSize(spendable.length, 2) * feeRateSatPerByte;
-  const sendableSat = Math.max(0, totalSat - feeSat);
-  return Number((sendableSat / SATOSHIS_PER_COIN).toFixed(8));
+  return inspectSlntSpendableSummary(utxos, feeRateSatPerByte).maxSingleTxSlnt;
 }
 
 function buildP2pkhScript(address: string): Buffer {
@@ -261,6 +336,7 @@ export function buildAndSignSlntTransaction(params: {
   const matchingSlnt = utxos.filter(
     (u) =>
       !u.assetName &&
+      !isAssetScriptHex(u.script) &&
       Number.isSafeInteger(u.satoshis) &&
       u.satoshis > 0 &&
       TXID_HEX_RE.test(u.txid) &&
@@ -280,11 +356,12 @@ export function buildAndSignSlntTransaction(params: {
     throw new Error("No spendable SLNT UTXOs available for this address.");
   }
 
+  const selectableChunk = spendableSlnt.slice(0, MAX_SLNT_INPUTS_PER_TX);
   const selected: ExplorerUtxo[] = [];
   let totalIn = 0;
   let estimatedFee = estimateTxSize(1, 2) * feeRateSatPerByte;
 
-  for (const u of spendableSlnt) {
+  for (const u of selectableChunk) {
     selected.push(u);
     totalIn += u.satoshis;
     estimatedFee = estimateTxSize(selected.length, 2) * feeRateSatPerByte;
@@ -295,6 +372,12 @@ export function buildAndSignSlntTransaction(params: {
 
   if (totalIn < targetSat + estimatedFee) {
     const maxAvail = Math.max(0, totalIn - estimatedFee) / SATOSHIS_PER_COIN;
+    const totalAllSat = spendableSlnt.reduce((sum, u) => sum + u.satoshis, 0);
+    if (spendableSlnt.length > MAX_SLNT_INPUTS_PER_TX && totalAllSat >= targetSat) {
+      throw new Error(
+        `Single transaction limit (${MAX_SLNT_INPUTS_PER_TX} inputs / ~100 KB relay limit) reached. Max sendable in this chunk: ${maxAvail.toFixed(8)} SLNT (Est. fee: ${(estimatedFee / SATOSHIS_PER_COIN).toFixed(6)} SLNT across ${selected.length} inputs). Use "Send Max Chunk" to send in batches.`
+      );
+    }
     const lockedNote = summarizeLockedBalanceNote(lockedSlnt, false, "SLNT");
     throw new Error(
       `Insufficient SLNT balance including network fee. Max sendable: ${maxAvail.toFixed(8)} SLNT.${
@@ -413,6 +496,7 @@ export function buildAndSignAssetTransaction(params: {
   const matchingSlntForGas = utxos.filter(
     (u) =>
       !u.assetName &&
+      !isAssetScriptHex(u.script) &&
       Number.isSafeInteger(u.satoshis) &&
       u.satoshis > 0 &&
       TXID_HEX_RE.test(u.txid) &&

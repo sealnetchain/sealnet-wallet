@@ -2,12 +2,24 @@ import * as bitcoin from "bitcoinjs-lib";
 import * as ecc from "@bitcoinerlab/secp256k1";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, migrateStratumUrl } from "../config";
-import { decryptWalletSecret, encryptWalletSecret } from "../crypto-vault";
 import {
+  BACKUP_FORMAT_ID,
+  BACKUP_NETWORK_ID,
+  BACKUP_SCHEMA_VERSION,
+  buildEncryptedBackupPayload,
+  decryptWalletSecret,
+  encryptWalletSecret,
+  exportEncryptedBackupToFile,
+  parseEncryptedBackupDocument,
+  restoreFromEncryptedBackupJson,
+} from "../crypto-vault";
+import {
+  broadcastSignedTransaction,
   clearConfirmedTxCache,
   fetchLiveNetworkOverview,
   fetchWalletExplorerState,
   filterWalletTransactions,
+  formatDynamicHashrateFromMh,
   mergeWalletExplorerState,
   type WalletExplorerState,
   type WalletTxHistoryItem,
@@ -25,16 +37,20 @@ import {
   SEALNET_NETWORK,
   deriveWalletFromMnemonic,
   deriveWalletFromWif,
+  diagnoseMnemonicPhrase,
   generateMnemonic12,
   isValidSealNetAddress,
   validateMnemonicPhrase,
 } from "../sealnet-network";
 import {
+  MAX_SLNT_INPUTS_PER_TX,
   buildAndSignAssetTransaction,
   buildAndSignSlntTransaction,
   estimateAssetOutputBytes,
   estimateMaxSendableSlnt,
   estimateTxSize,
+  inspectSlntSpendableSummary,
+  isAssetScriptHex,
 } from "../tx-builder";
 
 describe("SealNet Desktop Wallet & Cryptography", () => {
@@ -995,5 +1011,654 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
         search: "DDD444",
       }).map((t) => t.txid)
     ).toEqual(["ddd444".padEnd(64, "0")]);
+  });
+
+  it("strictly excludes OP_RVN_ASSET (0xc0) outputs from SLNT UTXOs without false positives on 0xc0 pubKeyHash bytes", () => {
+    const sender = deriveWalletFromMnemonic(generateMnemonic12());
+    const receiver = deriveWalletFromMnemonic(generateMnemonic12());
+    // Standard 25-byte P2PKH whose 20-byte hash160 happens to contain 0xc0 must still be allowed
+    const p2pkhWithC0Byte = `76a914${"c0".repeat(20)}88ac`;
+    // Real OP_RVN_ASSET output: P2PKH + OP_RVN_ASSET (0xc0) + asset payload
+    const opRvnAssetScript = `${Buffer.from(
+      bitcoin.address.toOutputScript(sender.address, SEALNET_NETWORK)
+    ).toString("hex")}c00f72766e74085345414c474f4c440000000000000000`;
+
+    expect(isAssetScriptHex(p2pkhWithC0Byte)).toBe(false);
+    expect(isAssetScriptHex(opRvnAssetScript)).toBe(true);
+
+    // Even if an asset UTXO carries non-zero satoshis and lacks assetName metadata, SLNT tx builder ignores it
+    const slntOnlySummary = inspectSlntSpendableSummary(
+      [
+        {
+          address: sender.address,
+          txid: "1".repeat(64),
+          outputIndex: 0,
+          script: opRvnAssetScript,
+          satoshis: 100_000_000,
+          height: 1000,
+          confirmations: 200,
+        },
+        {
+          address: sender.address,
+          txid: "2".repeat(64),
+          outputIndex: 0,
+          script: p2pkhWithC0Byte,
+          satoshis: 200_000_000,
+          height: 1000,
+          confirmations: 200,
+        },
+      ],
+      2000
+    );
+    expect(slntOnlySummary.spendableUtxoCount).toBe(1);
+    expect(slntOnlySummary.totalSpendableSlnt).toBe(2);
+
+    expect(() =>
+      buildAndSignSlntTransaction({
+        utxos: [
+          {
+            address: sender.address,
+            txid: "1".repeat(64),
+            outputIndex: 0,
+            script: opRvnAssetScript,
+            satoshis: 500_000_000,
+            height: 1000,
+            confirmations: 200,
+          },
+        ],
+        fromAddress: sender.address,
+        toAddress: receiver.address,
+        amountSlnt: 1,
+        wif: sender.wif,
+      })
+    ).toThrow(/No spendable SLNT UTXOs/i);
+  });
+
+  it("caps large SLNT sweeps at MAX_SLNT_INPUTS_PER_TX (~100 KB limit) and allows chunked Max Send", () => {
+    const sender = deriveWalletFromMnemonic(generateMnemonic12());
+    const receiver = deriveWalletFromMnemonic(generateMnemonic12());
+    const p2pkhHex = Buffer.from(
+      bitcoin.address.toOutputScript(sender.address, SEALNET_NETWORK)
+    ).toString("hex");
+
+    const manyUtxos = Array.from({ length: MAX_SLNT_INPUTS_PER_TX + 50 }, (_, i) => ({
+      address: sender.address,
+      txid: i.toString(16).padStart(64, "0"),
+      outputIndex: 0,
+      script: p2pkhHex,
+      satoshis: 20_000_000, // 0.2 SLNT each -> 120 SLNT total across 600 UTXOs
+      height: 10_000 + i,
+      confirmations: 200,
+    }));
+
+    const summary = inspectSlntSpendableSummary(manyUtxos, 2000);
+    expect(summary.isChunked).toBe(true);
+    expect(summary.spendableUtxoCount).toBe(MAX_SLNT_INPUTS_PER_TX + 50);
+    expect(summary.chunkInputCount).toBe(MAX_SLNT_INPUTS_PER_TX);
+    expect(summary.totalSpendableSlnt).toBe(120);
+    expect(summary.estimatedChunkBytes).toBeLessThan(100_000);
+
+    // Sweeping the full 119 SLNT exceeds 550 inputs and throws a clear chunking error
+    expect(() =>
+      buildAndSignSlntTransaction({
+        utxos: manyUtxos,
+        fromAddress: sender.address,
+        toAddress: receiver.address,
+        amountSlnt: 115,
+        wif: sender.wif,
+        feeRateSatPerByte: 2000,
+      })
+    ).toThrow(/Single transaction limit/i);
+
+    // Sweeping maxSingleTxSlnt succeeds cleanly under 100 KB
+    const batchTx = buildAndSignSlntTransaction({
+      utxos: manyUtxos,
+      fromAddress: sender.address,
+      toAddress: receiver.address,
+      amountSlnt: summary.maxSingleTxSlnt,
+      wif: sender.wif,
+      feeRateSatPerByte: 2000,
+    });
+    expect(batchTx.inputCount).toBe(MAX_SLNT_INPUTS_PER_TX);
+    expect(batchTx.sizeBytes).toBeLessThan(100_000);
+  });
+
+  it("uses /api/address/:addr/utxos when available and falls back cleanly on 404", async () => {
+    clearConfirmedTxCache();
+    const addr = "STi1mhSZ9meeJXWrkrGPE25wygb1x5MjGb";
+    const recentTxid = "aa".repeat(32);
+    const oldUtxoTxid = "bb".repeat(32);
+    const p2pkhHex = "76a914" + "11".repeat(20) + "88ac";
+
+    // Case 1: /utxos returns 200 with historical UTXO beyond the 1 returned txid
+    const spyOk = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/overview")) {
+          return new Response(JSON.stringify({ height: 25000 }), { status: 200 });
+        }
+        if (url.includes(`/api/address/${addr}/utxos`)) {
+          return new Response(
+            JSON.stringify({
+              address: addr,
+              height: 25000,
+              utxos: [
+                {
+                  address: addr,
+                  txid: recentTxid,
+                  outputIndex: 0,
+                  script: p2pkhHex,
+                  satoshis: 100_000_000,
+                  height: 24990,
+                  confirmations: 11,
+                  isCoinbase: true,
+                },
+                {
+                  address: addr,
+                  txid: oldUtxoTxid,
+                  outputIndex: 0,
+                  script: p2pkhHex,
+                  satoshis: 900_000_000,
+                  height: 15000,
+                  confirmations: 10001,
+                  isCoinbase: false,
+                },
+              ],
+              assetUtxos: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes(`/api/search/${addr}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "address",
+              data: {
+                address: addr,
+                balance: { balance: 1_000_000_000, received: 1_000_000_000 },
+                assets: {},
+                txids: [recentTxid],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes(`/api/search/${recentTxid}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "tx",
+              data: {
+                txid: recentTxid,
+                blockheight: 24990,
+                confirmations: 11,
+                vin: [{ coinbase: "03" }],
+                vout: [{ value: 1, n: 0, scriptPubKey: { hex: p2pkhHex, addresses: [addr] } }],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+
+    try {
+      const state = await fetchWalletExplorerState(addr, DEFAULT_CONFIG);
+      expect(state.utxos).toHaveLength(2);
+      expect(state.immatureCoinbaseSlnt).toBe(1);
+      expect(
+        state.utxos.find((u) => u.txid === oldUtxoTxid)?.satoshis
+      ).toBe(900_000_000);
+    } finally {
+      spyOk.mockRestore();
+    }
+
+    // Case 2: /utxos returns 404 -> falls back gracefully to txid-scan discovery
+    clearConfirmedTxCache();
+    const spy404 = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/overview")) {
+          return new Response(JSON.stringify({ height: 25000 }), { status: 200 });
+        }
+        if (url.includes(`/api/address/${addr}/utxos`)) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (url.includes(`/api/search/${addr}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "address",
+              data: {
+                address: addr,
+                balance: { balance: 100_000_000, received: 100_000_000 },
+                assets: {},
+                txids: [recentTxid],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes(`/api/search/${recentTxid}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "tx",
+              data: {
+                txid: recentTxid,
+                blockheight: 24500,
+                confirmations: 501,
+                vin: [{ coinbase: "03" }],
+                vout: [{ value: 1, n: 0, scriptPubKey: { hex: p2pkhHex, addresses: [addr] } }],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+
+    try {
+      const fallbackState = await fetchWalletExplorerState(addr, DEFAULT_CONFIG);
+      expect(fallbackState.utxos).toHaveLength(1);
+      expect(fallbackState.utxos[0].satoshis).toBe(100_000_000);
+      expect(fallbackState.immatureCoinbaseSlnt).toBe(0);
+    } finally {
+      spy404.mockRestore();
+    }
+  });
+
+  it("completes full create -> export .sealnet-backup.json (fresh salt/IV + read-back check) -> restore -> valid tx signing round-trip", async () => {
+    const phrase = generateMnemonic12();
+    const created = deriveWalletFromMnemonic(phrase);
+    const receiver = deriveWalletFromMnemonic(generateMnemonic12());
+    const password = "BackupRoundTrip!2026";
+
+    const vault = await encryptWalletSecret(
+      {
+        kind: "mnemonic",
+        secret: phrase,
+        address: created.address,
+        derivationPath: created.derivationPath,
+      },
+      password,
+      10_000
+    );
+
+    const writtenPayloads: string[] = [];
+    const export1 = await exportEncryptedBackupToFile(vault, {
+      password,
+      expectedAddress: created.address,
+      customWriteAndReadBack: async (_name, payload) => {
+        writtenPayloads.push(payload);
+        return { saved: true, path: "E:\\sealnet-backup.json", readBackJson: payload };
+      },
+    });
+    const export2 = await exportEncryptedBackupToFile(vault, {
+      password,
+      expectedAddress: created.address,
+      customWriteAndReadBack: async (_name, payload) => {
+        writtenPayloads.push(payload);
+        return { saved: true, path: "E:\\sealnet-backup-2.json", readBackJson: payload };
+      },
+    });
+
+    expect(export1.saved).toBe(true);
+    expect(export1.verified).toBe(true);
+    expect(export2.verified).toBe(true);
+
+    const parsed1 = parseEncryptedBackupDocument(writtenPayloads[0]);
+    const parsed2 = parseEncryptedBackupDocument(writtenPayloads[1]);
+    expect(parsed1.backup?.schemaVersion).toBe(BACKUP_SCHEMA_VERSION);
+    expect(parsed1.backup?.format).toBe(BACKUP_FORMAT_ID);
+    expect(parsed1.backup?.network).toBe(BACKUP_NETWORK_ID);
+    expect(parsed1.backup?.derivationPath).toBe(DEFAULT_CONFIG.network.derivationPath);
+    expect(parsed1.backup?.address).toBe(created.address);
+    expect(parsed1.backup?.kdf.name).toBe("pbkdf2-sha256");
+    expect(parsed1.backup?.cipher.name).toBe("aes-256-gcm");
+    // Fresh random salt & IV per export
+    expect(parsed1.vault.saltB64).not.toBe(parsed2.vault.saltB64);
+    expect(parsed1.vault.ivB64).not.toBe(parsed2.vault.ivB64);
+
+    // Restore from exported JSON and sign an offline tx
+    const restored = await restoreFromEncryptedBackupJson(writtenPayloads[0], password);
+    expect(restored.wallet.address).toBe(created.address);
+    expect(restored.wallet.wif).toBe(created.wif);
+    expect(restored.wallet.derivationPath).toBe(created.derivationPath);
+
+    const p2pkhHex = Buffer.from(
+      bitcoin.address.toOutputScript(restored.wallet.address, SEALNET_NETWORK)
+    ).toString("hex");
+    const signed = buildAndSignSlntTransaction({
+      utxos: [
+        {
+          address: restored.wallet.address,
+          txid: "c".repeat(64),
+          outputIndex: 0,
+          script: p2pkhHex,
+          satoshis: 500_000_000,
+          height: 20_000,
+          confirmations: 150,
+        },
+      ],
+      fromAddress: restored.wallet.address,
+      toAddress: receiver.address,
+      amountSlnt: 1.5,
+      wif: restored.wallet.wif,
+    });
+    const parsedTx = bitcoin.Transaction.fromHex(signed.rawHex);
+    expect(parsedTx.outs[0].value).toBe(150_000_000);
+    expect(signed.txid).toBe(parsedTx.getId());
+  });
+
+  it("produces identical keys whether restoring from .sealnet-backup.json or normalized 12-word phrase", async () => {
+    const phrase = generateMnemonic12();
+    const password = "EquivalenceTest#99";
+    const words = phrase.split(" ");
+    const messyPhrase = `\n  ${words.slice(0, 4).join("   ").toUpperCase()}\t\n  ${words
+      .slice(4)
+      .join("  ")}\n `;
+
+    const fromWords = deriveWalletFromMnemonic(messyPhrase);
+    const vault = await encryptWalletSecret(
+      {
+        kind: "mnemonic",
+        secret: phrase,
+        address: fromWords.address,
+        derivationPath: fromWords.derivationPath,
+      },
+      password,
+      10_000
+    );
+    const jsonPayload = buildEncryptedBackupPayload(vault);
+    const fromJson = await restoreFromEncryptedBackupJson(jsonPayload, password);
+
+    expect(fromJson.wallet.address).toBe(fromWords.address);
+    expect(fromJson.wallet.wif).toBe(fromWords.wif);
+    expect(fromJson.wallet.secret).toBe(phrase);
+  });
+
+  it("decrypts hardcoded dummy v1 .sealnet-backup.json golden fixture to expected SealNet address", async () => {
+    const GOLDEN_FIXTURE_JSON = JSON.stringify({
+      schemaVersion: 1,
+      format: "sealnet-encrypted-backup-v1",
+      network: "SealNet Mainnet",
+      derivationPath: "m/44'/175'/0'/0/0",
+      address: "SRkBstDsaqnjsRkH7zDsM145gv2trs3Spc",
+      kdf: {
+        name: "pbkdf2-sha256",
+        iterations: 10000,
+        saltB64: "ABEiM0RVZneImaq7zN3u/w==",
+      },
+      cipher: {
+        name: "aes-256-gcm",
+        ivB64: "ECAwQFBgcICQoLDA",
+      },
+      exportedAt: "2026-01-01T00:00:00.000Z",
+      vault: {
+        version: 1,
+        kind: "mnemonic",
+        address: "SRkBstDsaqnjsRkH7zDsM145gv2trs3Spc",
+        derivationPath: "m/44'/175'/0'/0/0",
+        kdf: "pbkdf2-sha256",
+        iterations: 10000,
+        saltB64: "ABEiM0RVZneImaq7zN3u/w==",
+        ivB64: "ECAwQFBgcICQoLDA",
+        ciphertextB64:
+          "J5wJIxlBa5ZrZ1KmNuHXNPW4x2E+O2JlwywCiJLOJmWDw8LH8igPAS+OjGblKYTvUvPfPIxrMz7VIW6982FmEdX/JdukMxOQPWvrLIpjsuKUqOtSFITSa/vRKUTFwfnLsyW4a/k9AAC4+uv+VgPmcN0chfvzqY/g6rd5mudu9roQP5FYLCiUQtu1IpPmtybWfB4BEW2rs9321k9PZl4EwQsOpiOjkgUT9OS7sQNfJ7NMa/czIqkSelLT47XbK4JgxaqROfX+WDl/whzNHk7YztflGsRhli4l86yi8LsPb8k=",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+
+    const restored = await restoreFromEncryptedBackupJson(
+      GOLDEN_FIXTURE_JSON,
+      "sealnet-golden-test-v1"
+    );
+    expect(restored.wallet.address).toBe("SRkBstDsaqnjsRkH7zDsM145gv2trs3Spc");
+    expect(restored.wallet.secret).toBe(
+      "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    );
+    expect(restored.backup?.schemaVersion).toBe(1);
+  });
+
+  it("rejects tampered backups, wrong passwords, fingerprint mismatches, corrupted read-backs, and invalid mnemonics", async () => {
+    const phrase = generateMnemonic12();
+    const walletA = deriveWalletFromMnemonic(phrase);
+    const walletB = deriveWalletFromMnemonic(generateMnemonic12());
+    const password = "CorrectHorseBattery!";
+
+    const vaultA = await encryptWalletSecret(
+      {
+        kind: "mnemonic",
+        secret: phrase,
+        address: walletA.address,
+        derivationPath: walletA.derivationPath,
+      },
+      password,
+      10_000
+    );
+    const validJson = buildEncryptedBackupPayload(vaultA);
+
+    // 1. Wrong password
+    await expect(
+      restoreFromEncryptedBackupJson(validJson, "WrongPassword!99")
+    ).rejects.toThrow(/Incorrect password/i);
+
+    // 2. 1-byte flipped ciphertext -> AES-GCM authentication failure
+    const parsedForBitFlip = JSON.parse(validJson);
+    const ctBytes = Buffer.from(parsedForBitFlip.vault.ciphertextB64, "base64");
+    ctBytes[5] ^= 0xff;
+    parsedForBitFlip.vault.ciphertextB64 = ctBytes.toString("base64");
+    await expect(
+      restoreFromEncryptedBackupJson(JSON.stringify(parsedForBitFlip), password)
+    ).rejects.toThrow(/Incorrect password or corrupted/i);
+
+    // 3. Truncated / malformed JSON
+    await expect(
+      restoreFromEncryptedBackupJson(validJson.slice(0, 80), password)
+    ).rejects.toThrow(/malformed or truncated/i);
+
+    // 4a. Mismatched outer address fingerprint
+    const outerMismatch = JSON.parse(validJson);
+    outerMismatch.address = walletB.address;
+    await expect(
+      restoreFromEncryptedBackupJson(JSON.stringify(outerMismatch), password)
+    ).rejects.toThrow(/fingerprint mismatch/i);
+
+    // 4b. Swapped vault.address against valid ciphertext belonging to walletA
+    const innerMismatch = JSON.parse(validJson);
+    innerMismatch.address = walletB.address;
+    innerMismatch.vault.address = walletB.address;
+    await expect(
+      restoreFromEncryptedBackupJson(JSON.stringify(innerMismatch), password)
+    ).rejects.toThrow(/fingerprint mismatch/i);
+
+    // 5. Post-export read-back verification catches corrupted USB/disk write
+    await expect(
+      exportEncryptedBackupToFile(vaultA, {
+        password,
+        expectedAddress: walletA.address,
+        customWriteAndReadBack: async (_name, payload) => ({
+          saved: true,
+          path: "F:\\bad-usb.json",
+          readBackJson: payload.slice(0, payload.length - 12),
+        }),
+      })
+    ).rejects.toThrow(/malformed or truncated/i);
+
+    // 6. Messy valid vs invalid BIP-39 12-word diagnostics
+    expect(diagnoseMnemonicPhrase("one two three").error).toMatch(/12 or 24 words/i);
+    expect(
+      diagnoseMnemonicPhrase(
+        "notabipword abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+      ).error
+    ).toMatch(/Unknown recovery word/i);
+    expect(
+      diagnoseMnemonicPhrase(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon"
+      ).error
+    ).toMatch(/checksum/i);
+    expect(
+      diagnoseMnemonicPhrase(`  ${phrase.toUpperCase().replace(/ /g, "\n  ")}  `).valid
+    ).toBe(true);
+  });
+
+  it("restores legacy pre-patch .sealnet-backup.json files without top-level schemaVersion/kdf/cipher", async () => {
+    const phrase = generateMnemonic12();
+    const wallet = deriveWalletFromMnemonic(phrase);
+    const password = "LegacyBackupPass!1";
+    const legacyVault = await encryptWalletSecret(
+      {
+        kind: "mnemonic",
+        secret: phrase,
+        address: wallet.address,
+        derivationPath: wallet.derivationPath,
+      },
+      password,
+      10_000
+    );
+    const legacyBackupJson = JSON.stringify({
+      format: "sealnet-encrypted-backup-v1",
+      network: "SealNet Mainnet",
+      exportedAt: "2026-06-01T12:00:00.000Z",
+      note: "Legacy pre-patch USB backup",
+      vault: legacyVault,
+    });
+
+    const parsed = parseEncryptedBackupDocument(legacyBackupJson);
+    expect(parsed.vault.version).toBe(1);
+    expect(parsed.vault.address).toBe(wallet.address);
+
+    const restored = await restoreFromEncryptedBackupJson(
+      legacyBackupJson,
+      password
+    );
+    expect(restored.wallet.address).toBe(wallet.address);
+    expect(restored.wallet.wif).toBe(wallet.wif);
+    expect(restored.wallet.secret).toBe(phrase);
+  });
+
+  it("formats network hashrate dynamically across H/s, kH/s, MH/s, GH/s, TH/s, and PH/s", () => {
+    expect(formatDynamicHashrateFromMh(0)).toBe("—");
+    expect(formatDynamicHashrateFromMh(0.0005)).toBe("500 H/s");
+    expect(formatDynamicHashrateFromMh(0.5)).toBe("500.00 kH/s");
+    expect(formatDynamicHashrateFromMh(124.83)).toBe("124.83 MH/s");
+    expect(formatDynamicHashrateFromMh(4670.43)).toBe("4.67 GH/s");
+    expect(formatDynamicHashrateFromMh(2_500_000)).toBe("2.50 TH/s");
+    expect(formatDynamicHashrateFromMh(1_250_000_000)).toBe("1.25 PH/s");
+  });
+
+  it("broadcastSignedTransaction sends { rawtx, hex }, parses { txid }, and strips HTML error pages", async () => {
+    const expectedTxid = "ab".repeat(32);
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, string>;
+        expect(body.hex).toBe("02000000deadbeef");
+        expect(body.rawtx).toBe("02000000deadbeef");
+        return new Response(JSON.stringify({ txid: expectedTxid }), { status: 200 });
+      })
+      .mockImplementationOnce(async () => {
+        return new Response(
+          "<!DOCTYPE html><html><body><pre>Cannot POST /api/tx/broadcast</pre></body></html>",
+          { status: 404 }
+        );
+      })
+      .mockImplementationOnce(async () => {
+        return new Response(
+          JSON.stringify({ error: "min relay fee not met" }),
+          { status: 400 }
+        );
+      });
+
+    try {
+      const ok = await broadcastSignedTransaction("02000000deadbeef", DEFAULT_CONFIG);
+      expect(ok.txid).toBe(expectedTxid);
+
+      await expect(
+        broadcastSignedTransaction("02000000deadbeef", DEFAULT_CONFIG)
+      ).rejects.toThrow(/endpoint is unavailable.*404/i);
+
+      await expect(
+        broadcastSignedTransaction("02000000deadbeef", DEFAULT_CONFIG)
+      ).rejects.toThrow(/min relay fee not met/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps optimistic pending Sent transactions across unconfirmed background syncs and replaces them once confirmed", () => {
+    const addr = "STi1mhSZ9meeJXWrkrGPE25wygb1x5MjGb";
+    const pendingTxid = "fe".repeat(32);
+    const confirmedTxid = "12".repeat(32);
+
+    const prevWithOptimistic: WalletExplorerState = {
+      address: addr,
+      balanceSlnt: 100,
+      receivedSlnt: 100,
+      sentSlnt: 0,
+      sealgoldBalance: 0,
+      assetBalances: [],
+      utxos: [],
+      txCount: 2,
+      blockHeight: 25000,
+      explorerReachable: true,
+      lastSyncedAt: new Date().toISOString(),
+      transactions: [
+        {
+          txid: pendingTxid,
+          time: 1797800100,
+          confirmations: 0,
+          slntDelta: -10.01,
+          kind: "Sent",
+        },
+        {
+          txid: confirmedTxid,
+          time: 1797800000,
+          confirmations: 5,
+          slntDelta: 50,
+          kind: "Mining Reward",
+        },
+      ],
+    };
+
+    // Unconfirmed sync before block confirmation: mempool txid isn't in explorer yet, so pending Sent stays at top
+    const mempoolSync: WalletExplorerState = {
+      ...prevWithOptimistic,
+      txCount: 1,
+      transactions: [
+        {
+          txid: confirmedTxid,
+          time: 1797800000,
+          confirmations: 6,
+          slntDelta: 50,
+          kind: "Mining Reward",
+        },
+      ],
+    };
+    const mergedPending = mergeWalletExplorerState(prevWithOptimistic, mempoolSync);
+    expect(mergedPending?.transactions[0].txid).toBe(pendingTxid);
+    expect(mergedPending?.transactions[0].confirmations).toBe(0);
+    expect(mergedPending?.transactions[0].kind).toBe("Sent");
+
+    // Once mined into a block, explorer returns confirmation=1 and overwrites the pending row
+    const confirmedSync: WalletExplorerState = {
+      ...mempoolSync,
+      txCount: 2,
+      transactions: [
+        {
+          txid: pendingTxid,
+          height: 25001,
+          time: 1797800120,
+          confirmations: 1,
+          slntDelta: -10.01,
+          kind: "Sent",
+        },
+        ...mempoolSync.transactions,
+      ],
+    };
+    const mergedConfirmed = mergeWalletExplorerState(mergedPending, confirmedSync);
+    expect(mergedConfirmed?.transactions[0].txid).toBe(pendingTxid);
+    expect(mergedConfirmed?.transactions[0].confirmations).toBe(1);
+    expect(mergedConfirmed?.transactions[0].height).toBe(25001);
   });
 });

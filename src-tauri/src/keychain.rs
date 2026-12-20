@@ -51,6 +51,7 @@ fn sanitize_backup_filename(raw: &str) -> String {
 pub struct ExportBackupResult {
     pub saved: bool,
     pub path: Option<String>,
+    pub read_back_json: Option<String>,
 }
 
 fn vault_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -224,16 +225,26 @@ pub fn export_encrypted_backup_file(
     let safe_name = sanitize_backup_filename(&default_name);
     match prompt_save_dialog(&safe_name)? {
         Some(path) => {
-            fs::write(&path, clean_backup.as_bytes())
-                .map_err(|e| format!("Failed to write backup file: {e}"))?;
+            {
+                let mut file = fs::File::create(&path)
+                    .map_err(|e| format!("Failed to create backup file: {e}"))?;
+                file.write_all(clean_backup.as_bytes())
+                    .map_err(|e| format!("Failed to write backup file: {e}"))?;
+                file.sync_all()
+                    .map_err(|e| format!("Failed to flush backup file to disk: {e}"))?;
+            }
+            let read_back = fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read back saved backup file for verification: {e}"))?;
             Ok(ExportBackupResult {
                 saved: true,
                 path: Some(path.to_string_lossy().to_string()),
+                read_back_json: Some(read_back),
             })
         }
         None => Ok(ExportBackupResult {
             saved: false,
             path: None,
+            read_back_json: None,
         }),
     }
 }

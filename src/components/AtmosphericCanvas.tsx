@@ -17,7 +17,11 @@ import {
 } from "lucide-react";
 import { BlockchainVisual } from "./BlockchainVisual";
 import type { IntensityPreset } from "../lib/config";
-import { openExternalUrl, type LiveNetworkOverview } from "../lib/explorer-api";
+import {
+  formatDynamicHashrateFromMh,
+  openExternalUrl,
+  type LiveNetworkOverview,
+} from "../lib/explorer-api";
 import type {
   FriendlyMinerError,
   GpuDevice,
@@ -86,9 +90,9 @@ const ChainTipTimer = memo(function ChainTipTimer({
   const isOverTarget = blockSeconds > 60;
 
   return (
-    <div className="mt-0.5 space-y-1">
+    <div className="mt-1 space-y-1">
       <div
-        className={`font-mono text-[11px] tabular-nums ${
+        className={`font-mono text-xs font-semibold tabular-nums ${
           isOverTarget ? "text-[#F59E0B]" : "text-[#10B981]"
         }`}
       >
@@ -513,7 +517,7 @@ export function AtmosphericCanvas({
       />
 
       {/* Main Content Area (Leaves room on right for Chrono Block Tape) */}
-      <div className="relative z-10 flex flex-1 flex-col justify-between p-5 pr-40 sm:p-6 sm:pr-48">
+      <div className="relative z-10 flex flex-1 flex-col justify-between p-5 pr-48 sm:p-6 sm:pr-56">
         {/* Top Atmospheric Status Row + Reconnecting / Latest Share Pill */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -715,14 +719,14 @@ export function AtmosphericCanvas({
       {/* Right-Edge Chrono Block Tape */}
       <aside
         aria-label="Live Block Height Ruler"
-        className="absolute top-0 right-0 bottom-0 z-20 flex w-36 flex-col justify-between border-l border-[#D4AF37]/15 bg-[#07150F]/[0.94] px-3 py-4 sm:w-44 sm:px-3.5"
+        className="absolute top-0 right-0 bottom-0 z-20 flex w-44 flex-col justify-between border-l border-[#D4AF37]/15 bg-[#07150F]/[0.94] px-3.5 py-4 sm:w-52 sm:px-4"
       >
         <div>
-          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#D4AF37]">
+          <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#D4AF37]">
             <Blocks className="h-3.5 w-3.5" />
             <span>Chain Tip</span>
           </div>
-          <div className="mt-1 font-mono text-base font-extrabold text-[#F8FAFC] tabular-nums">
+          <div className="mt-1 font-mono text-lg font-extrabold text-[#F8FAFC] tabular-nums">
             {currentHeight > 0
               ? `#${currentHeight.toLocaleString()}`
               : "Syncing"}
@@ -737,15 +741,15 @@ export function AtmosphericCanvas({
               title={`Core v1.0.4 coinbase maturity upgrade at Block 30,000 (${(
                 30_000 - currentHeight
               ).toLocaleString()} blocks remaining)`}
-              className="mt-2.5 rounded-lg border border-white/[0.07] bg-[#0B2017] px-2 py-1.5"
+              className="mt-2.5 rounded-lg border border-white/[0.07] bg-[#0B2017] px-2.5 py-2"
             >
-              <div className="flex items-center justify-between font-mono text-[10px] tabular-nums">
+              <div className="flex items-center justify-between font-mono text-xs tabular-nums">
                 <span className="font-semibold text-[#CBD5E1]">#30,000</span>
-                <span className="text-[#F3E5AB]">
+                <span className="font-semibold text-[#F3E5AB]">
                   ~{((30_000 - currentHeight) / 1440).toFixed(1)}d
                 </span>
               </div>
-              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-white/10">
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                 <div
                   className="h-full rounded-full bg-[#D4AF37]/80"
                   style={{
@@ -757,7 +761,7 @@ export function AtmosphericCanvas({
           ) : immatureCoinbaseSlnt > 0 ? (
             <div
               title="Newly mined rewards unlock after 100 confirmations (Core v1.0.4)"
-              className="mt-2.5 rounded-lg border border-[#F59E0B]/25 bg-[#2A1D0B]/70 px-2 py-1.5 font-mono text-[10px]"
+              className="mt-2.5 rounded-lg border border-[#F59E0B]/25 bg-[#2A1D0B]/70 px-2.5 py-2 font-mono text-xs"
             >
               <div className="flex items-center justify-between text-[#FDE68A]">
                 <span>Maturing</span>
@@ -768,7 +772,7 @@ export function AtmosphericCanvas({
         </div>
 
         {/* Graduated Vernier Ruler */}
-        <div className="my-3 flex flex-1 flex-col justify-between border-r border-white/15 pr-2.5">
+        <div className="my-2.5 flex flex-1 flex-col justify-between border-r border-white/15 pr-2.5">
           {rulerBlocks.length > 0 ? (
             (() => {
               const latest = networkOverview?.latestBlocks ?? [];
@@ -807,11 +811,11 @@ export function AtmosphericCanvas({
                     key={blk}
                     className="flex flex-1 flex-col justify-between"
                   >
-                    <div className="flex items-center justify-end gap-2 font-mono text-[11px] tabular-nums">
+                    <div className="flex items-center justify-end gap-2 font-mono text-xs tabular-nums">
                       {isFuture ? (
                         <span
                           title={tooltip}
-                          className="text-[#94A3B8]/40"
+                          className="text-[#94A3B8]/55"
                         >
                           #{blk.toLocaleString()}
                         </span>
@@ -826,8 +830,8 @@ export function AtmosphericCanvas({
                           }
                           className={`cursor-pointer transition-colors ${
                             isTip
-                              ? "rounded bg-[#D4AF37] px-1.5 py-0.5 text-[11px] font-extrabold text-[#07150F] hover:bg-[#F59E0B]"
-                              : "text-[#CBD5E1] hover:text-[#F3E5AB]"
+                              ? "rounded bg-[#D4AF37] px-2 py-0.5 text-xs font-extrabold text-[#07150F] hover:bg-[#F59E0B]"
+                              : "font-medium text-[#CBD5E1] hover:text-[#F3E5AB]"
                           }`}
                         >
                           #{blk.toLocaleString()}
@@ -858,20 +862,20 @@ export function AtmosphericCanvas({
               });
             })()
           ) : (
-            <div className="my-auto text-right font-mono text-[11px] text-[#94A3B8]">
+            <div className="my-auto text-right font-mono text-xs text-[#94A3B8]">
               Waiting for tip...
             </div>
           )}
         </div>
 
         {/* Difficulty, Network Speed, Peers & Share */}
-        <div className="space-y-2 border-t border-white/10 pt-2.5 text-[11px]">
+        <div className="space-y-2.5 border-t border-white/10 pt-3">
           <div>
-            <div className="flex items-center gap-1 font-bold uppercase tracking-wider text-[#94A3B8]">
-              <Activity className="h-3 w-3 text-[#10B981]" />
+            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">
+              <Activity className="h-3.5 w-3.5 text-[#10B981]" />
               <span>Difficulty</span>
             </div>
-            <div className="mt-0.5 font-mono text-xs font-bold text-[#F8FAFC] tabular-nums">
+            <div className="mt-0.5 font-mono text-sm font-bold text-[#F8FAFC] tabular-nums">
               {networkOverview?.difficulty
                 ? networkOverview.difficulty.toFixed(4)
                 : "—"}
@@ -879,32 +883,32 @@ export function AtmosphericCanvas({
           </div>
 
           <div>
-            <div className="font-bold uppercase tracking-wider text-[#94A3B8]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">
               Net Hashrate
             </div>
-            <div className="mt-0.5 font-mono text-xs font-bold text-[#10B981] tabular-nums">
-              {networkOverview?.networkHashrateMh
-                ? `${networkOverview.networkHashrateMh.toFixed(2)} MH/s`
-                : "—"}
+            <div className="mt-0.5 font-mono text-sm font-bold text-[#10B981] tabular-nums">
+              {formatDynamicHashrateFromMh(
+                networkOverview?.networkHashrateMh ?? 0
+              )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5 border-t border-white/[0.06] pt-2">
+          <div className="grid grid-cols-2 gap-2 border-t border-white/[0.06] pt-2.5">
             <div>
-              <div className="text-[9px] font-bold uppercase tracking-wider text-[#94A3B8]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">
                 Peers
               </div>
-              <div className="font-mono text-[11px] font-bold text-[#CBD5E1] tabular-nums">
+              <div className="mt-0.5 font-mono text-sm font-bold text-[#CBD5E1] tabular-nums">
                 {networkOverview?.connections
                   ? networkOverview.connections
                   : "—"}
               </div>
             </div>
             <div>
-              <div className="text-[9px] font-bold uppercase tracking-wider text-[#94A3B8]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">
                 {isMining && hashrateMh > 0 ? "Your Share" : "Pool Fee"}
               </div>
-              <div className="font-mono text-[11px] font-bold text-[#F3E5AB] tabular-nums">
+              <div className="mt-0.5 font-mono text-sm font-bold text-[#F3E5AB] tabular-nums">
                 {isMining &&
                 hashrateMh > 0 &&
                 (networkOverview?.networkHashrateMh ?? 0) > 0

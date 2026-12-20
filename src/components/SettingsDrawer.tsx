@@ -98,6 +98,8 @@ export function SettingsDrawer({
 
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupPassword, setBackupPassword] = useState("");
+  const [backupExportBusy, setBackupExportBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -115,6 +117,7 @@ export function SettingsDrawer({
     setPoolUrl(config.endpoints.poolBaseUrl);
     setBackupNotice(null);
     setBackupError(null);
+    setBackupPassword("");
 
     if (isTauri()) {
       isEnabled()
@@ -188,19 +191,32 @@ export function SettingsDrawer({
       setBackupError("Create or unlock your wallet before exporting a backup.");
       return;
     }
+    if (!backupPassword) {
+      setBackupError(
+        "Enter your current wallet password to re-encrypt and verify the backup file."
+      );
+      return;
+    }
+    setBackupExportBusy(true);
     try {
-      const res = await exportEncryptedBackupToFile(storedVault);
+      const res = await exportEncryptedBackupToFile(storedVault, {
+        password: backupPassword,
+        expectedAddress: storedVault.address,
+      });
       if (res.saved) {
+        setBackupPassword("");
         setBackupNotice(
           res.path
-            ? `Encrypted wallet backup saved to: ${res.path}`
-            : "Encrypted wallet backup exported successfully."
+            ? `Verified & saved encrypted wallet backup to: ${res.path}`
+            : "Verified & exported encrypted wallet backup successfully."
         );
       }
     } catch (err) {
       setBackupError(
         err instanceof Error ? err.message : "Could not export backup file."
       );
+    } finally {
+      setBackupExportBusy(false);
     }
   }
 
@@ -582,13 +598,35 @@ export function SettingsDrawer({
                     </li>
                   </ol>
 
+                  <div className="mt-4">
+                    <label
+                      htmlFor="settings-backup-password"
+                      className="block text-xs font-semibold text-[#CBD5E1]"
+                    >
+                      Confirm Wallet Password (for post-write verification)
+                    </label>
+                    <input
+                      id="settings-backup-password"
+                      type="password"
+                      value={backupPassword}
+                      onChange={(e) => setBackupPassword(e.target.value)}
+                      placeholder="Enter current wallet password..."
+                      className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                    />
+                  </div>
+
                   <button
                     type="button"
+                    disabled={backupExportBusy}
                     onClick={() => void handleExportUsbBackup()}
-                    className="mt-4 inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B]"
+                    className="mt-4 inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B] disabled:opacity-60"
                   >
                     <HardDriveDownload className="h-4 w-4" />
-                    <span>Export Encrypted Backup to USB / File</span>
+                    <span>
+                      {backupExportBusy
+                        ? "Exporting & Verifying..."
+                        : "Export Encrypted Backup to USB / File"}
+                    </span>
                   </button>
 
                   {backupNotice && (

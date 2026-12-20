@@ -9,12 +9,14 @@ import {
 interface FirstRunWelcomeModalProps {
   visible: boolean;
   onCreateOrImportWallet: () => void;
+  onRestoreBackupJson?: () => void;
   onDismiss: () => void;
 }
 
 export function FirstRunWelcomeModal({
   visible,
   onCreateOrImportWallet,
+  onRestoreBackupJson,
   onDismiss,
 }: FirstRunWelcomeModalProps) {
   if (!visible) return null;
@@ -110,14 +112,27 @@ export function FirstRunWelcomeModal({
             Dismiss
           </button>
 
-          <button
-            type="button"
-            onClick={onCreateOrImportWallet}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#F59E0B] px-6 py-2.5 text-xs font-extrabold text-[#081913] shadow-[0_0_24px_rgba(245,158,11,0.35)] hover:brightness-105"
-          >
-            <Wallet className="h-4 w-4" />
-            <span>Create or Import Wallet →</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onRestoreBackupJson && (
+              <button
+                type="button"
+                onClick={onRestoreBackupJson}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#10B981]/45 bg-[#194232]/75 px-4 py-2.5 text-xs font-bold text-[#F8FAFC] transition-colors hover:bg-[#194232]"
+              >
+                <HardDriveDownload className="h-3.5 w-3.5 text-[#10B981]" />
+                <span>Restore Backup (.json)</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onCreateOrImportWallet}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#F59E0B] px-6 py-2.5 text-xs font-extrabold text-[#081913] shadow-[0_0_24px_rgba(245,158,11,0.35)] hover:brightness-105"
+            >
+              <Wallet className="h-4 w-4" />
+              <span>Create or Import Wallet →</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
