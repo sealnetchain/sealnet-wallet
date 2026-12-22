@@ -128,7 +128,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("SealNet-Desktop/1.0.4")
+            .user_agent("SealNet-Desktop/1.0.5")
             .dns_resolver(Arc::new(SafeDnsResolver))
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))

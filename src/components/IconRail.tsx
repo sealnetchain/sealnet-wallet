@@ -42,6 +42,7 @@ interface IconRailProps {
   settingsOpen: boolean;
   shareOpen?: boolean;
   walletUnlocked: boolean;
+  walletConfigured?: boolean;
   onSelectView: (view: NavView) => void;
   onOpenShare: () => void;
   onOpenSettings: () => void;
@@ -53,6 +54,7 @@ export function IconRail({
   settingsOpen,
   shareOpen = false,
   walletUnlocked,
+  walletConfigured = true,
   onSelectView,
   onOpenShare,
   onOpenSettings,
@@ -81,9 +83,18 @@ export function IconRail({
       <div className="flex flex-col items-center gap-6">
         <button
           type="button"
+          disabled={!walletConfigured}
           onClick={() => onSelectView("dashboard")}
-          title="SealNet Desktop"
-          className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-2xl border border-[#D4AF37]/30 bg-[#194232]/70 p-1.5 transition-transform hover:scale-105"
+          title={
+            walletConfigured
+              ? "SealNet Desktop"
+              : "Set up or restore a wallet first"
+          }
+          className={`flex h-11 w-11 items-center justify-center rounded-2xl border border-[#D4AF37]/30 bg-[#194232]/70 p-1.5 transition-transform ${
+            walletConfigured
+              ? "cursor-pointer hover:scale-105"
+              : "cursor-not-allowed opacity-50"
+          }`}
         >
           <img
             src="/seal_net_logo.png"
@@ -96,17 +107,27 @@ export function IconRail({
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeView === item.id && !settingsOpen;
+            const isDisabled = !walletConfigured && item.id !== "transfer";
             return (
               <button
                 key={item.id}
                 type="button"
-                title={item.label}
+                disabled={isDisabled}
+                title={
+                  isDisabled
+                    ? "Set up or restore a wallet first"
+                    : item.label
+                }
                 aria-label={item.label}
-                onClick={() => onSelectView(item.id)}
-                className={`group relative flex h-12 w-12 cursor-pointer items-center justify-center rounded-2xl transition-all ${
-                  active
-                    ? "bg-[#194232] text-[#D4AF37] ring-1 ring-[#D4AF37]/50 shadow-[0_0_18px_rgba(212,175,55,0.2)]"
-                    : "text-[#94A3B8] hover:bg-[#194232]/40 hover:text-[#F8FAFC]"
+                onClick={() => {
+                  if (!isDisabled) onSelectView(item.id);
+                }}
+                className={`group relative flex h-12 w-12 items-center justify-center rounded-2xl transition-all ${
+                  isDisabled
+                    ? "cursor-not-allowed text-[#64748B] opacity-30"
+                    : active
+                      ? "cursor-pointer bg-[#194232] text-[#D4AF37] ring-1 ring-[#D4AF37]/50 shadow-[0_0_18px_rgba(212,175,55,0.2)]"
+                      : "cursor-pointer text-[#94A3B8] hover:bg-[#194232]/40 hover:text-[#F8FAFC]"
                 }`}
               >
                 <Icon className="h-5 w-5" />
@@ -146,13 +167,22 @@ export function IconRail({
 
         <button
           type="button"
-          title="Settings"
+          disabled={!walletConfigured}
+          title={
+            walletConfigured
+              ? "Settings"
+              : "Set up or restore a wallet first"
+          }
           aria-label="Settings"
-          onClick={onOpenSettings}
-          className={`flex h-12 w-12 cursor-pointer items-center justify-center rounded-2xl transition-all ${
-            settingsOpen
-              ? "bg-[#D4AF37] text-[#081913]"
-              : "text-[#94A3B8] hover:bg-[#194232]/40 hover:text-[#F8FAFC]"
+          onClick={() => {
+            if (walletConfigured) onOpenSettings();
+          }}
+          className={`flex h-12 w-12 items-center justify-center rounded-2xl transition-all ${
+            !walletConfigured
+              ? "cursor-not-allowed text-[#64748B] opacity-30"
+              : settingsOpen
+                ? "cursor-pointer bg-[#D4AF37] text-[#081913]"
+                : "cursor-pointer text-[#94A3B8] hover:bg-[#194232]/40 hover:text-[#F8FAFC]"
           }`}
         >
           <Settings className="h-5 w-5" />

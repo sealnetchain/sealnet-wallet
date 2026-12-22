@@ -548,15 +548,204 @@ export function filterWalletTransactions(
   });
 }
 
+export const TX_STANDARD_CONFIRMATIONS = 6;
+export const TX_COINBASE_MATURITY_CONFIRMATIONS = 100;
+
+export type TxSettlementStage =
+  | "pending"
+  | "immature"
+  | "confirming"
+  | "completed";
+
+export interface TxSettlementStatus {
+  stage: TxSettlementStage;
+  badgeLabel: string;
+  detailLabel: string;
+  confirmations: number;
+  requiredConfirmations: number;
+}
+
+export function getTxSettlementStatus(
+  tx: Pick<WalletTxHistoryItem, "kind" | "confirmations">
+): TxSettlementStatus {
+  const conf = Math.max(0, Math.floor(Number(tx.confirmations ?? 0) || 0));
+  const isMining = tx.kind === "Mining Reward";
+  const required = isMining
+    ? TX_COINBASE_MATURITY_CONFIRMATIONS
+    : TX_STANDARD_CONFIRMATIONS;
+
+  if (conf <= 0) {
+    return {
+      stage: "pending",
+      badgeLabel: "Pending",
+      detailLabel: "Pending",
+      confirmations: 0,
+      requiredConfirmations: required,
+    };
+  }
+
+  if (isMining && conf < required) {
+    return {
+      stage: "immature",
+      badgeLabel: `Immature (${conf}/${required})`,
+      detailLabel: `Confirmed (${conf})`,
+      confirmations: conf,
+      requiredConfirmations: required,
+    };
+  }
+
+  if (!isMining && conf < required) {
+    return {
+      stage: "confirming",
+      badgeLabel: `Confirming (${conf}/${required})`,
+      detailLabel: `Confirmed (${conf})`,
+      confirmations: conf,
+      requiredConfirmations: required,
+    };
+  }
+
+  return {
+    stage: "completed",
+    badgeLabel: "Completed",
+    detailLabel: `Confirmed (${conf})`,
+    confirmations: conf,
+    requiredConfirmations: required,
+  };
+}
+
 const MAX_CACHED_TXS = 2000;
 const TX_BATCH_SIZE = 3;
 const TX_BATCH_SPACING_MS = 180;
 const MAX_UNCACHED_TXS_PER_CYCLE = 50;
-const MAX_DISPLAY_TRANSACTIONS = 50;
+const MAX_DISPLAY_TRANSACTIONS = 200;
+const MAX_RETAINED_SENT_TXS = 200;
+const TX_HISTORY_STORAGE_PREFIX = "sealnet_wallet_tx_history_v1:";
 const confirmedTxCache = new Map<string, CachedTxEntry>();
 
 export function clearConfirmedTxCache(): void {
   confirmedTxCache.clear();
+}
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    if (
+      typeof globalThis !== "undefined" &&
+      "localStorage" in globalThis &&
+      globalThis.localStorage
+    ) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    // Ignore storage access errors in restricted/SSR contexts
+  }
+  return null;
+}
+
+export function readPersistedWalletTransactions(
+  address: string
+): WalletTxHistoryItem[] {
+  if (!address) return [];
+  const storage = getSafeLocalStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(`${TX_HISTORY_STORAGE_PREFIX}${address}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: WalletTxHistoryItem[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as WalletTxHistoryItem).txid === "string" &&
+        (item as WalletTxHistoryItem).txid.length > 0
+      ) {
+        out.push(item as WalletTxHistoryItem);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function writePersistedWalletTransactions(
+  address: string,
+  transactions: WalletTxHistoryItem[]
+): void {
+  if (!address) return;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    const retained = retainTransactionsWithSent(transactions, 0);
+    storage.setItem(
+      `${TX_HISTORY_STORAGE_PREFIX}${address}`,
+      JSON.stringify(retained)
+    );
+  } catch {
+    // Ignore quota or serialization errors
+  }
+}
+
+export function clearPersistedWalletTransactions(address: string): void {
+  if (!address) return;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(`${TX_HISTORY_STORAGE_PREFIX}${address}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function retainTransactionsWithSent(
+  transactions: WalletTxHistoryItem[],
+  blockHeight = 0
+): WalletTxHistoryItem[] {
+  const deduped = new Map<string, WalletTxHistoryItem>();
+  for (const item of transactions) {
+    if (!item?.txid) continue;
+    const recomputedConf =
+      item.height && item.height > 0 && blockHeight >= item.height
+        ? Math.max(0, blockHeight - item.height + 1)
+        : item.confirmations;
+    deduped.set(item.txid, {
+      ...item,
+      confirmations: recomputedConf,
+    });
+  }
+
+  const sorted = Array.from(deduped.values()).sort((a, b) => {
+    if (
+      typeof a.confirmations === "number" &&
+      typeof b.confirmations === "number" &&
+      a.confirmations !== b.confirmations
+    ) {
+      return a.confirmations - b.confirmations;
+    }
+    return (b.time ?? 0) - (a.time ?? 0);
+  });
+
+  if (sorted.length <= MAX_DISPLAY_TRANSACTIONS) {
+    return sorted;
+  }
+
+  const kept = sorted.slice(0, MAX_DISPLAY_TRANSACTIONS);
+  const keptIds = new Set(kept.map((t) => t.txid));
+  let extraSent = 0;
+  for (let i = MAX_DISPLAY_TRANSACTIONS; i < sorted.length; i++) {
+    const item = sorted[i];
+    if (
+      item.kind === "Sent" &&
+      !keptIds.has(item.txid) &&
+      extraSent < MAX_RETAINED_SENT_TXS
+    ) {
+      kept.push(item);
+      keptIds.add(item.txid);
+      extraSent += 1;
+    }
+  }
+  return kept;
 }
 
 export function mergeWalletExplorerState(
@@ -564,33 +753,36 @@ export function mergeWalletExplorerState(
   next: WalletExplorerState
 ): WalletExplorerState | null {
   if (prev && prev.address !== next.address) {
-    return next.explorerReachable ? { ...next, error: undefined } : null;
+    if (!next.explorerReachable) return null;
+    const persisted = readPersistedWalletTransactions(next.address);
+    const mergedNewAddr = retainTransactionsWithSent(
+      [...persisted, ...next.transactions],
+      next.blockHeight
+    );
+    if (mergedNewAddr.length > 0) {
+      writePersistedWalletTransactions(next.address, mergedNewAddr);
+    }
+    return { ...next, transactions: mergedNewAddr, error: undefined };
   }
   if (!next.explorerReachable) {
     return prev ? { ...prev, error: next.error } : null;
   }
 
-  let mergedTransactions = next.transactions;
-  if (prev && prev.transactions.length > 0) {
-    const mergedByTxid = new Map<string, WalletTxHistoryItem>();
-    for (const item of prev.transactions) {
-      if (item?.txid) mergedByTxid.set(item.txid, item);
-    }
-    for (const item of next.transactions) {
-      if (item?.txid) mergedByTxid.set(item.txid, item);
-    }
-    mergedTransactions = Array.from(mergedByTxid.values())
-      .sort((a, b) => {
-        if (
-          typeof a.confirmations === "number" &&
-          typeof b.confirmations === "number" &&
-          a.confirmations !== b.confirmations
-        ) {
-          return a.confirmations - b.confirmations;
-        }
-        return (b.time ?? 0) - (a.time ?? 0);
-      })
-      .slice(0, MAX_DISPLAY_TRANSACTIONS);
+  const resolvedTip =
+    next.blockHeight > 0 ? next.blockHeight : (prev?.blockHeight ?? 0);
+  const persisted = readPersistedWalletTransactions(next.address);
+  const combinedSource = [
+    ...persisted,
+    ...(prev?.transactions ?? []),
+    ...next.transactions,
+  ];
+  const mergedTransactions =
+    combinedSource.length > 0
+      ? retainTransactionsWithSent(combinedSource, resolvedTip)
+      : next.transactions;
+
+  if (mergedTransactions.length > 0) {
+    writePersistedWalletTransactions(next.address, mergedTransactions);
   }
 
   const preservePrevUtxos =
@@ -607,7 +799,7 @@ export function mergeWalletExplorerState(
     immatureCoinbaseSlnt: preservePrevUtxos
       ? prev!.immatureCoinbaseSlnt
       : next.immatureCoinbaseSlnt,
-    blockHeight: next.blockHeight > 0 ? next.blockHeight : (prev?.blockHeight ?? 0),
+    blockHeight: resolvedTip,
     error: next.error,
   };
 }
@@ -747,26 +939,13 @@ export function buildWalletExplorerStateFromTxs(params: {
   const candidateUtxos: ExplorerUtxo[] = [];
   const rawTransactions: { item: WalletTxHistoryItem; origIdx: number }[] = [];
 
-  // Pass 2: process chronologically (oldest -> newest) for UTXO discovery & deltas
-  for (let idx = txidsNewestFirst.length - 1; idx >= 0; idx--) {
-    const txid = txidsNewestFirst[idx];
-    const origIdx = originalIndexMap.get(txid) ?? idx;
-    const entry = resolvedTxMap.get(txid);
-    if (!entry) {
-      const prevRow = previousTxMap.get(txid);
-      if (prevRow) {
-        const recomputedPrevConf =
-          prevRow.height && prevRow.height > 0 && blockHeight >= prevRow.height
-            ? Math.max(0, blockHeight - prevRow.height + 1)
-            : prevRow.confirmations;
-        rawTransactions.push({
-          item: { ...prevRow, confirmations: recomputedPrevConf },
-          origIdx,
-        });
-      }
-      continue;
-    }
-
+  const summarizeTxEntry = (
+    txid: string,
+    entry: CachedTxEntry
+  ): {
+    item: WalletTxHistoryItem;
+    outputsToAddress: ExplorerUtxo[];
+  } => {
     const detail = entry.detail;
     const effectiveConfirmations = computeEffectiveConfirmations(
       entry,
@@ -785,6 +964,7 @@ export function buildWalletExplorerStateFromTxs(params: {
     let outSlnt = 0;
     const assetDeltaMap = new Map<string, number>();
     const isCoinbase = Boolean(detail.vin?.[0]?.coinbase);
+    const outputsToAddress: ExplorerUtxo[] = [];
 
     for (const vin of detail.vin ?? []) {
       const outKey =
@@ -833,7 +1013,7 @@ export function buildWalletExplorerStateFromTxs(params: {
             (assetDeltaMap.get(assetName) ?? 0) + assetAmount
           );
         }
-        candidateUtxos.push({
+        outputsToAddress.push({
           address,
           txid,
           outputIndex: Number(vout.n ?? 0),
@@ -865,7 +1045,7 @@ export function buildWalletExplorerStateFromTxs(params: {
           ? "Received"
           : "Sent";
 
-    rawTransactions.push({
+    return {
       item: {
         txid,
         height: utxoHeight || undefined,
@@ -875,13 +1055,61 @@ export function buildWalletExplorerStateFromTxs(params: {
         assetDeltas: assetDeltas.length > 0 ? assetDeltas : undefined,
         kind,
       },
+      outputsToAddress,
+    };
+  };
+
+  // Pass 2: process chronologically (oldest -> newest) for UTXO discovery & deltas
+  for (let idx = txidsNewestFirst.length - 1; idx >= 0; idx--) {
+    const txid = txidsNewestFirst[idx];
+    const origIdx = originalIndexMap.get(txid) ?? idx;
+    const entry = resolvedTxMap.get(txid);
+    if (!entry) {
+      const prevRow = previousTxMap.get(txid);
+      if (prevRow) {
+        const recomputedPrevConf =
+          prevRow.height && prevRow.height > 0 && blockHeight >= prevRow.height
+            ? Math.max(0, blockHeight - prevRow.height + 1)
+            : prevRow.confirmations;
+        rawTransactions.push({
+          item: { ...prevRow, confirmations: recomputedPrevConf },
+          origIdx,
+        });
+      }
+      continue;
+    }
+
+    const summarized = summarizeTxEntry(txid, entry);
+    candidateUtxos.push(...summarized.outputsToAddress);
+    rawTransactions.push({
+      item: summarized.item,
       origIdx,
     });
   }
 
-  // Keep any previous transaction rows when no detail resolved this cycle only if
-  // they belong to txidsNewestFirst (handled above). Now sort newest-first:
-  // confirmations ascending -> time descending -> original txids index ascending.
+  // Also preserve persisted / prior transactions (especially Sent txs) that may have fallen
+  // outside the explorer's latest txids window, updating confirmations or hydrated details.
+  for (const prevRow of previousTransactions) {
+    if (!prevRow?.txid || originalIndexMap.has(prevRow.txid)) continue;
+    const resolvedExtra = resolvedTxMap.get(prevRow.txid);
+    if (resolvedExtra) {
+      rawTransactions.push({
+        item: summarizeTxEntry(prevRow.txid, resolvedExtra).item,
+        origIdx: Number.MAX_SAFE_INTEGER,
+      });
+      continue;
+    }
+    const recomputedPrevConf =
+      prevRow.height && prevRow.height > 0 && blockHeight >= prevRow.height
+        ? Math.max(0, blockHeight - prevRow.height + 1)
+        : prevRow.confirmations;
+    rawTransactions.push({
+      item: { ...prevRow, confirmations: recomputedPrevConf },
+      origIdx: Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  // Sort newest-first: confirmations ascending -> time descending -> original txids index ascending.
   rawTransactions.sort((a, b) => {
     const confA = a.item.confirmations;
     const confB = b.item.confirmations;
@@ -900,9 +1128,10 @@ export function buildWalletExplorerStateFromTxs(params: {
     return a.origIdx - b.origIdx;
   });
 
-  const transactions = rawTransactions
-    .slice(0, MAX_DISPLAY_TRANSACTIONS)
-    .map((entry) => entry.item);
+  const transactions = retainTransactionsWithSent(
+    rawTransactions.map((entry) => entry.item),
+    blockHeight
+  );
 
   const hydratedUnspentUtxos = candidateUtxos.filter(
     (u) =>
@@ -1296,6 +1525,21 @@ export async function hydrateWalletTransactions(
         ? previousState.blockHeight
         : 0;
 
+  const persistedPrevTxs = readPersistedWalletTransactions(snapshot.address);
+  const inMemoryPrevTxs =
+    previousState?.address === snapshot.address
+      ? previousState.transactions
+      : [];
+  const prevByTxid = new Map<string, WalletTxHistoryItem>();
+  for (const item of persistedPrevTxs) {
+    if (item?.txid) prevByTxid.set(item.txid, item);
+  }
+  for (const item of inMemoryPrevTxs) {
+    if (item?.txid) prevByTxid.set(item.txid, item);
+  }
+  const prevTxs = Array.from(prevByTxid.values());
+
+  const snapshotTxidSet = new Set(snapshot.txidsNewestFirst);
   const resolvedTxMap = new Map<string, CachedTxEntry>();
   const uncachedTxIds: string[] = [];
   for (const txid of snapshot.txidsNewestFirst) {
@@ -1307,9 +1551,31 @@ export async function hydrateWalletTransactions(
     }
   }
 
-  const uncachedToFetch = uncachedTxIds.slice(0, MAX_UNCACHED_TXS_PER_CYCLE);
+  // Also hydrate up to 10 persisted pending/unanchored txs that fell outside the explorer window
+  const extraPendingIds: string[] = [];
+  for (const prevRow of prevTxs) {
+    if (extraPendingIds.length >= 10) break;
+    if (!prevRow?.txid || snapshotTxidSet.has(prevRow.txid)) continue;
+    const needsLookup =
+      !prevRow.height || (prevRow.confirmations ?? 0) === 0;
+    if (!needsLookup) continue;
+    const cached = confirmedTxCache.get(prevRow.txid);
+    if (cached) {
+      resolvedTxMap.set(prevRow.txid, cached);
+    } else {
+      extraPendingIds.push(prevRow.txid);
+    }
+  }
+
+  const uncachedToFetch = [
+    ...extraPendingIds,
+    ...uncachedTxIds.slice(
+      0,
+      Math.max(10, MAX_UNCACHED_TXS_PER_CYCLE - extraPendingIds.length)
+    ),
+  ];
   const totalTxs = Math.min(
-    snapshot.txidsNewestFirst.length,
+    snapshot.txidsNewestFirst.length + extraPendingIds.length,
     resolvedTxMap.size + uncachedToFetch.length
   );
   let completedTxs = resolvedTxMap.size;
@@ -1386,11 +1652,6 @@ export async function hydrateWalletTransactions(
     await fetchTxBatchPass(failedFirstPass, false);
   }
 
-  const prevTxs =
-    previousState?.address === snapshot.address
-      ? previousState.transactions
-      : [];
-
   const hydrated = buildWalletExplorerStateFromTxs({
     address: snapshot.address,
     balanceSlnt: snapshot.balanceSlnt,
@@ -1406,6 +1667,10 @@ export async function hydrateWalletTransactions(
     directUtxos: snapshot.directUtxos,
     utxoEndpointAvailable: snapshot.utxoEndpointAvailable,
   });
+
+  if (hydrated.transactions.length > 0) {
+    writePersistedWalletTransactions(snapshot.address, hydrated.transactions);
+  }
 
   if (snapshot.txidsNewestFirst.length > 0 && hydrated.transactions.length === 0) {
     return {
@@ -1440,7 +1705,7 @@ export async function broadcastSignedTransaction(
 
   const res = await smartHttp(url, {
     method: "POST",
-    body: JSON.stringify({ rawtx: rawHex, hex: rawHex }),
+    body: JSON.stringify({ hex: rawHex }),
   });
 
   if (!res.ok) {

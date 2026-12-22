@@ -3,6 +3,13 @@ import * as ecc from "@bitcoinerlab/secp256k1";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, migrateStratumUrl } from "../config";
 import {
+  findSavedAddressLabel,
+  readSavedAddresses,
+  removeSavedAddress,
+  upsertSavedAddress,
+  writeSavedAddresses,
+} from "../address-book";
+import {
   BACKUP_FORMAT_ID,
   BACKUP_NETWORK_ID,
   BACKUP_SCHEMA_VERSION,
@@ -16,11 +23,15 @@ import {
 import {
   broadcastSignedTransaction,
   clearConfirmedTxCache,
+  clearPersistedWalletTransactions,
   fetchLiveNetworkOverview,
   fetchWalletExplorerState,
   filterWalletTransactions,
   formatDynamicHashrateFromMh,
+  getTxSettlementStatus,
   mergeWalletExplorerState,
+  readPersistedWalletTransactions,
+  retainTransactionsWithSent,
   type WalletExplorerState,
   type WalletTxHistoryItem,
 } from "../explorer-api";
@@ -1547,14 +1558,15 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
     expect(formatDynamicHashrateFromMh(1_250_000_000)).toBe("1.25 PH/s");
   });
 
-  it("broadcastSignedTransaction sends { rawtx, hex }, parses { txid }, and strips HTML error pages", async () => {
+  it("broadcastSignedTransaction sends { hex } without duplicating payload, parses { txid }, and strips HTML error pages", async () => {
     const expectedTxid = "ab".repeat(32);
     const spy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementationOnce(async (_url, init) => {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, string>;
-        expect(body.hex).toBe("02000000deadbeef");
-        expect(body.rawtx).toBe("02000000deadbeef");
+        const rawBody = String(init?.body ?? "{}");
+        const body = JSON.parse(rawBody) as Record<string, string>;
+        expect(body).toEqual({ hex: "02000000deadbeef" });
+        expect(rawBody.length).toBeLessThan(64);
         return new Response(JSON.stringify({ txid: expectedTxid }), { status: 200 });
       })
       .mockImplementationOnce(async () => {
@@ -1660,5 +1672,277 @@ describe("SealNet Desktop Auto GPU & Miner Selection", () => {
     expect(mergedConfirmed?.transactions[0].txid).toBe(pendingTxid);
     expect(mergedConfirmed?.transactions[0].confirmations).toBe(1);
     expect(mergedConfirmed?.transactions[0].height).toBe(25001);
+  });
+
+  it("never evicts older Sent transactions when >200 mining payouts arrive and persists Sent history across restarts", async () => {
+    const addr = "STi1mhSZ9meeJXWrkrGPE25wygb1x5MjGb";
+    const sentTxid = "0a0ac1c02571dd9e05a30141209f3c86b407d3282a6190d34d646d942f444950";
+
+    // Build 220 newer Mining Reward rows + 1 older Sent row
+    const payouts: WalletTxHistoryItem[] = Array.from({ length: 220 }, (_, idx) => ({
+      txid: idx.toString(16).padStart(64, "a"),
+      height: 25400 + idx,
+      time: 1797810000 + idx * 60,
+      confirmations: 220 - idx,
+      slntDelta: 0.25,
+      kind: "Mining Reward",
+    }));
+    const oldSent: WalletTxHistoryItem = {
+      txid: sentTxid,
+      height: 24820,
+      time: 1797803095,
+      confirmations: 799,
+      slntDelta: -1.00452,
+      kind: "Sent",
+    };
+
+    const retained = retainTransactionsWithSent([oldSent, ...payouts], 25620);
+    expect(retained.some((t) => t.txid === sentTxid && t.kind === "Sent")).toBe(true);
+    expect(retained.find((t) => t.txid === sentTxid)?.confirmations).toBe(801);
+
+    // Simulate localStorage persistence across app restarts where /api/search/:addr only returns newer payouts
+    const memStore = new Map<string, string>();
+    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => memStore.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          memStore.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          memStore.delete(k);
+        },
+      } as Partial<Storage>,
+    });
+
+    clearConfirmedTxCache();
+    clearPersistedWalletTransactions(addr);
+
+    const newerPayoutTxid = "1a9346d3622398b008d457cc6cacd3b3a8fe1f58fbc6a7a5fb4d8a9a9e51750a";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/overview")) {
+          return new Response(JSON.stringify({ height: 25609 }), { status: 200 });
+        }
+        if (url.endsWith(`/api/search/${addr}`)) {
+          // Simulate explorer returning only a newer txid (old Sent tx fell outside slice)
+          return new Response(
+            JSON.stringify({
+              type: "address",
+              data: {
+                address: addr,
+                balance: { balance: 100_000_000, received: 200_000_000 },
+                assets: {},
+                txids: [newerPayoutTxid],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith(`/api/search/${newerPayoutTxid}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "tx",
+              data: {
+                txid: newerPayoutTxid,
+                blockheight: 25607,
+                confirmations: 3,
+                time: 1797850366,
+                vin: [{ coinbase: "03" }],
+                vout: [{ value: 0.25, n: 0, scriptPubKey: { addresses: [addr] } }],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith(`/api/search/${sentTxid}`)) {
+          return new Response(
+            JSON.stringify({
+              type: "tx",
+              data: {
+                txid: sentTxid,
+                blockheight: 24820,
+                confirmations: 790,
+                time: 1797803095,
+                vin: [{ address: addr, value: 1729.4711615 }],
+                vout: [
+                  {
+                    value: 1,
+                    n: 0,
+                    scriptPubKey: { addresses: ["SZmAw4LQzQhtAec4fpp1yuyk7unXt4FJcN"] },
+                  },
+                  {
+                    value: 1728.4666415,
+                    n: 1,
+                    scriptPubKey: { addresses: [addr] },
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+
+    try {
+      // Save optimistic pending Sent tx right after broadcast (before closing app)
+      const initialOptimistic: WalletExplorerState = {
+        address: addr,
+        balanceSlnt: 1,
+        receivedSlnt: 2,
+        sentSlnt: 1,
+        sealgoldBalance: 0,
+        assetBalances: [],
+        utxos: [],
+        txCount: 1,
+        blockHeight: 24820,
+        explorerReachable: true,
+        lastSyncedAt: new Date().toISOString(),
+        transactions: [
+          {
+            txid: sentTxid,
+            time: 1797803090,
+            confirmations: 0,
+            slntDelta: -1.00452,
+            kind: "Sent",
+          },
+        ],
+      };
+      mergeWalletExplorerState(null, initialOptimistic);
+
+      // Simulate app restart (`previousState = null`) after newer payouts pushed sentTxid off explorer slice
+      const restarted = await fetchWalletExplorerState(addr, DEFAULT_CONFIG);
+      const sentRows = filterWalletTransactions(restarted.transactions, {
+        type: "sent",
+        status: "all",
+        asset: "all",
+        search: "",
+      });
+      expect(sentRows).toHaveLength(1);
+      expect(sentRows[0].txid).toBe(sentTxid);
+      expect(sentRows[0].height).toBe(24820);
+      expect(sentRows[0].confirmations).toBe(790);
+      expect(readPersistedWalletTransactions(addr).some((t) => t.txid === sentTxid)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      clearConfirmedTxCache();
+      clearPersistedWalletTransactions(addr);
+      if (prevStorage === undefined) {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      } else {
+        Object.defineProperty(globalThis, "localStorage", {
+          configurable: true,
+          value: prevStorage,
+        });
+      }
+    }
+  });
+
+  it("saves, updates labels, persists, and removes labeled addresses in the Address Book", () => {
+    const poolFeeAddr = "SZmAw4LQzQhtAec4fpp1yuyk7unXt4FJcN";
+    const coldAddr = "STi1mhSZ9meeJXWrkrGPE25wygb1x5MjGb";
+
+    expect(() =>
+      upsertSavedAddress([], { label: "", address: poolFeeAddr })
+    ).toThrow(/label/i);
+    expect(() =>
+      upsertSavedAddress([], { label: "Bad", address: "1BitcoinInvalid" })
+    ).toThrow(/valid SealNet/i);
+
+    let list = upsertSavedAddress([], {
+      label: "Pool Fee",
+      address: poolFeeAddr,
+    });
+    list = upsertSavedAddress(list, {
+      label: "Cold Vault",
+      address: coldAddr,
+    });
+    expect(list).toHaveLength(2);
+    expect(findSavedAddressLabel(list, poolFeeAddr)).toBe("Pool Fee");
+
+    // Re-saving an existing address updates its label without creating a duplicate
+    list = upsertSavedAddress(list, {
+      label: "SealNet Infra",
+      address: poolFeeAddr,
+    });
+    expect(list).toHaveLength(2);
+    expect(findSavedAddressLabel(list, poolFeeAddr)).toBe("SealNet Infra");
+
+    const memStore = new Map<string, string>();
+    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => memStore.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          memStore.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          memStore.delete(k);
+        },
+      } as Partial<Storage>,
+    });
+
+    try {
+      writeSavedAddresses(list);
+      const reloaded = readSavedAddresses();
+      expect(reloaded).toHaveLength(2);
+      expect(findSavedAddressLabel(reloaded, coldAddr)).toBe("Cold Vault");
+
+      const afterDelete = removeSavedAddress(reloaded, coldAddr);
+      writeSavedAddresses(afterDelete);
+      expect(readSavedAddresses()).toHaveLength(1);
+      expect(findSavedAddressLabel(readSavedAddresses(), coldAddr)).toBeUndefined();
+    } finally {
+      if (prevStorage === undefined) {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      } else {
+        Object.defineProperty(globalThis, "localStorage", {
+          configurable: true,
+          value: prevStorage,
+        });
+      }
+    }
+  });
+
+  it("classifies transaction settlement badges including Completed once required confirmations finish", () => {
+    expect(getTxSettlementStatus({ kind: "Sent", confirmations: 0 })).toMatchObject({
+      stage: "pending",
+      badgeLabel: "Pending",
+      detailLabel: "Pending",
+    });
+    expect(getTxSettlementStatus({ kind: "Sent", confirmations: 2 })).toMatchObject({
+      stage: "confirming",
+      badgeLabel: "Confirming (2/6)",
+      detailLabel: "Confirmed (2)",
+    });
+    expect(getTxSettlementStatus({ kind: "Sent", confirmations: 6 })).toMatchObject({
+      stage: "completed",
+      badgeLabel: "Completed",
+      detailLabel: "Confirmed (6)",
+    });
+    expect(getTxSettlementStatus({ kind: "Received", confirmations: 12 })).toMatchObject({
+      stage: "completed",
+      badgeLabel: "Completed",
+      detailLabel: "Confirmed (12)",
+    });
+    expect(
+      getTxSettlementStatus({ kind: "Mining Reward", confirmations: 45 })
+    ).toMatchObject({
+      stage: "immature",
+      badgeLabel: "Immature (45/100)",
+      detailLabel: "Confirmed (45)",
+    });
+    expect(
+      getTxSettlementStatus({ kind: "Mining Reward", confirmations: 100 })
+    ).toMatchObject({
+      stage: "completed",
+      badgeLabel: "Completed",
+      detailLabel: "Confirmed (100)",
+    });
   });
 });

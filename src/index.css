@@ -190,3 +190,14 @@ body {
 .sealnet-no-native-reveal::-ms-clear {
   display: none;
 }
+
+.sealnet-no-spinner::-webkit-outer-spin-button,
+.sealnet-no-spinner::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.sealnet-no-spinner {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}

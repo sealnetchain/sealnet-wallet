@@ -3,6 +3,8 @@ import { QRCodeSVG } from "qrcode.react";
 import {
   AlertTriangle,
   ArrowUpRight,
+  Bookmark,
+  BookUser,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -13,8 +15,10 @@ import {
   EyeOff,
   HardDriveDownload,
   History,
+  Info,
   KeyRound,
   Lock,
+  Pencil,
   PlusCircle,
   QrCode,
   RefreshCw,
@@ -26,6 +30,14 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import {
+  findSavedAddressLabel,
+  readSavedAddresses,
+  removeSavedAddress,
+  upsertSavedAddress,
+  writeSavedAddresses,
+  type SavedAddressEntry,
+} from "../lib/address-book";
 import type { SealNetAppConfig } from "../lib/config";
 import {
   clearEncryptedVault,
@@ -43,6 +55,7 @@ import {
   broadcastSignedTransaction,
   fetchWalletExplorerState,
   filterWalletTransactions,
+  getTxSettlementStatus,
   mergeWalletExplorerState,
   openExternalUrl,
   type TxAssetFilter,
@@ -209,6 +222,7 @@ export function WalletTab({
     if (!activeWallet) {
       setExplorerState(null);
       setLocalExplorerError(null);
+      setIsMaxSelected(false);
       setPendingTransfer(null);
       setTransferPassword("");
       setShowTransferPassword(false);
@@ -243,6 +257,7 @@ export function WalletTab({
   const [sendAsset, setSendAsset] = useState<"SLNT" | "SEALGOLD">("SLNT");
   const [recipient, setRecipient] = useState("");
   const [amountInput, setAmountInput] = useState("");
+  const [isMaxSelected, setIsMaxSelected] = useState(false);
   const [feeTier, setFeeTier] = useState<FeeTier>("normal");
   const [pendingTransfer, setPendingTransfer] = useState<{
     asset: string;
@@ -267,6 +282,17 @@ export function WalletTab({
   const [txError, setTxError] = useState<string | null>(null);
   const [broadcastBusy, setBroadcastBusy] = useState(false);
   const [broadcastResult, setBroadcastResult] = useState<string | null>(null);
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddressEntry[]>(() =>
+    readSavedAddresses()
+  );
+  const [addressBookOpen, setAddressBookOpen] = useState(false);
+  const [addressBookSearch, setAddressBookSearch] = useState("");
+  const [addressBookLabelInput, setAddressBookLabelInput] = useState("");
+  const [addressBookAddressInput, setAddressBookAddressInput] = useState("");
+  const [addressBookError, setAddressBookError] = useState<string | null>(null);
+  const [inlineSaveOpen, setInlineSaveOpen] = useState(false);
+  const [inlineSaveLabel, setInlineSaveLabel] = useState("");
+  const [inlineSaveError, setInlineSaveError] = useState<string | null>(null);
 
   // Backup & security re-authentication modals
   const [revealSecret, setRevealSecret] = useState(false);
@@ -507,6 +533,54 @@ export function WalletTab({
   useEffect(() => {
     setTxPage(1);
   }, [txTypeFilter, txStatusFilter, txAssetFilter, txSearchQuery, activeWallet?.address]);
+
+  const matchedRecipientLabel = useMemo(
+    () => findSavedAddressLabel(savedAddresses, recipient),
+    [savedAddresses, recipient]
+  );
+
+  const matchedPendingTransferLabel = useMemo(
+    () =>
+      pendingTransfer
+        ? findSavedAddressLabel(savedAddresses, pendingTransfer.toAddress)
+        : undefined,
+    [savedAddresses, pendingTransfer]
+  );
+
+  const filteredSavedAddresses = useMemo(() => {
+    const q = addressBookSearch.trim().toLowerCase();
+    if (!q) return savedAddresses;
+    return savedAddresses.filter(
+      (entry) =>
+        entry.label.toLowerCase().includes(q) ||
+        entry.address.toLowerCase().includes(q)
+    );
+  }, [savedAddresses, addressBookSearch]);
+
+  useEffect(() => {
+    if (!isMaxSelected) return;
+    if (sendAsset === "SLNT") {
+      const feeRate =
+        FEE_TIERS.find((f) => f.id === feeTier)?.satPerByte ??
+        config.network.defaultFeeRateSatPerByte;
+      const utxos = explorerState?.utxos ?? [];
+      const maxSend =
+        utxos.length > 0
+          ? estimateMaxSendableSlnt(utxos, feeRate)
+          : Math.max(0, Number(((explorerState?.balanceSlnt ?? 0) - 0.001).toFixed(8)));
+      setAmountInput(maxSend.toFixed(8));
+    } else {
+      setAmountInput(String(explorerState?.sealgoldBalance ?? 0));
+    }
+  }, [
+    isMaxSelected,
+    sendAsset,
+    feeTier,
+    config.network.defaultFeeRateSatPerByte,
+    explorerState?.utxos,
+    explorerState?.balanceSlnt,
+    explorerState?.sealgoldBalance,
+  ]);
 
   function startNewWalletFlow() {
     setAuthError(null);
@@ -952,6 +1026,58 @@ export function WalletTab({
     setTransferModalError(null);
   }
 
+  function handleSaveInlineAddress() {
+    setInlineSaveError(null);
+    try {
+      const next = upsertSavedAddress(savedAddresses, {
+        label: inlineSaveLabel,
+        address: recipient,
+      });
+      writeSavedAddresses(next);
+      setSavedAddresses(next);
+      setInlineSaveOpen(false);
+      setInlineSaveLabel("");
+    } catch (err) {
+      setInlineSaveError(
+        err instanceof Error ? err.message : "Could not save address."
+      );
+    }
+  }
+
+  function handleSaveModalAddress(e: React.FormEvent) {
+    e.preventDefault();
+    setAddressBookError(null);
+    try {
+      const next = upsertSavedAddress(savedAddresses, {
+        label: addressBookLabelInput,
+        address: addressBookAddressInput,
+      });
+      writeSavedAddresses(next);
+      setSavedAddresses(next);
+      setAddressBookLabelInput("");
+      setAddressBookAddressInput("");
+    } catch (err) {
+      setAddressBookError(
+        err instanceof Error ? err.message : "Could not save address."
+      );
+    }
+  }
+
+  function handleDeleteSavedAddress(idOrAddress: string) {
+    const next = removeSavedAddress(savedAddresses, idOrAddress);
+    writeSavedAddresses(next);
+    setSavedAddresses(next);
+  }
+
+  function handlePickSavedAddress(entry: SavedAddressEntry) {
+    setRecipient(entry.address);
+    clearPendingTransferModal();
+    setTxError(null);
+    setInlineSaveOpen(false);
+    setInlineSaveError(null);
+    setAddressBookOpen(false);
+  }
+
   function handlePrepareSend(e: React.FormEvent) {
     e.preventDefault();
     if (!activeWallet) return;
@@ -965,6 +1091,24 @@ export function WalletTab({
         FEE_TIERS.find((f) => f.id === feeTier)?.satPerByte ??
         config.network.defaultFeeRateSatPerByte;
       const utxos = explorerState?.utxos ?? [];
+
+      const maxSendValue =
+        sendAsset === "SLNT"
+          ? utxos.length > 0
+            ? estimateMaxSendableSlnt(utxos, feeRate)
+            : Math.max(0, Number((slntBal - 0.001).toFixed(8)))
+          : sealgoldBal;
+      if (
+        sendAsset === "SLNT" &&
+        slntSpendableSummary.spendableUtxoCount > MAX_SLNT_INPUTS_PER_TX &&
+        Number.isFinite(amount) &&
+        amount > maxSendValue
+      ) {
+        setTxError(
+          `Max for one transfer right now is ${maxSendValue.toFixed(8)} SLNT.`
+        );
+        return;
+      }
 
       const built =
         sendAsset === "SLNT"
@@ -1137,6 +1281,7 @@ export function WalletTab({
       setTransferModalError(null);
       setBroadcastReceipt(receipt);
       setAmountInput("");
+      setIsMaxSelected(false);
       setRecipient("");
       void refreshExplorer();
     } catch (err) {
@@ -1235,80 +1380,210 @@ export function WalletTab({
     return (
       <div className="space-y-6">
         {view === "choose" && (
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            {/* Create New Wallet */}
-            <div className="flex flex-col justify-between rounded-3xl border border-[#D4AF37]/30 bg-gradient-to-b from-[#194232]/75 to-[#0E261D] p-7">
-              <div>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#D4AF37]/35 bg-[#194232] px-3 py-1 text-[11px] font-semibold text-[#F3E5AB]">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#D4AF37]" />
-                  <span>Ready in 30 Seconds</span>
-                </span>
-                <h2 className="mt-4 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
-                  Create a New Wallet
-                </h2>
-                <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
-                  Get your own personal SealNet wallet address saved safely on
-                  this PC so you can start mining{" "}
-                  <strong className="text-[#10B981]">$SLNT</strong> and collect{" "}
-                  <strong className="text-[#F59E0B]">SEALGOLD</strong> rewards.
-                </p>
+          <div className="space-y-5">
+            {/* Compact Reassurance Banner */}
+            <div className="rounded-3xl border border-[#D4AF37]/25 bg-gradient-to-r from-[#194232]/85 via-[#0E261D] to-[#081913] px-6 py-4">
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-[#10B981]">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>Private &amp; Password-Protected</span>
               </div>
-
-              <button
-                type="button"
-                onClick={startNewWalletFlow}
-                className="mt-7 inline-flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#F59E0B] px-6 text-sm font-extrabold text-[#081913] shadow-[0_0_24px_rgba(245,158,11,0.28)] transition-all hover:brightness-105"
-              >
-                <PlusCircle className="h-4 w-4" />
-                <span>Create My Wallet</span>
-              </button>
+              <h2 className="mt-2 text-xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                Ready to Mine $SLNT &amp; Collect SEALGOLD
+              </h2>
+              <p className="mt-1 text-sm leading-relaxed text-[#CBD5E1]/90">
+                Create a new wallet in 30 seconds or bring back an existing one.
+                Your recovery words stay locked with your password on this PC.
+              </p>
             </div>
 
-            {/* Import Existing Wallet */}
-            <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#0E261D]/90 p-7">
-              <div>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#081913] px-3 py-1 text-[11px] font-semibold text-[#94A3B8]">
-                  <KeyRound className="h-3.5 w-3.5 text-[#10B981]" />
-                  <span>Already Have a Wallet?</span>
-                </span>
-                <h2 className="mt-4 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
-                  Restore Existing Wallet
-                </h2>
-                <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                  Bring back an existing SealNet wallet using a saved{" "}
-                  <code className="font-mono text-[#F3E5AB]">
-                    .sealnet-backup.json
-                  </code>{" "}
-                  file, your 12 or 24 backup words, or a private key.
-                </p>
+            {/* Two Balanced Setup Cards */}
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              {/* Create New Wallet */}
+              <div className="flex flex-col justify-between rounded-3xl border border-[#D4AF37]/35 bg-gradient-to-b from-[#194232]/80 to-[#0E261D] p-6">
+                <div>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#194232] px-3 py-1 text-xs font-semibold text-[#F3E5AB]">
+                    <PlusCircle className="h-3.5 w-3.5 text-[#D4AF37]" />
+                    <span>New to SealNet · 30 Seconds</span>
+                  </span>
+                  <h3 className="mt-3.5 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                    Create a New Wallet
+                  </h3>
+                  <p className="mt-2 text-sm leading-relaxed text-[#CBD5E1]">
+                    Get your own personal SealNet wallet address for 1-click
+                    mining payouts and{" "}
+                    <strong className="text-[#F59E0B]">SEALGOLD</strong>{" "}
+                    rewards.
+                  </p>
+
+                  <ul className="mt-4 space-y-2.5 text-sm text-[#CBD5E1]">
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" />
+                      <span>
+                        12 secret recovery words with a quick 3-word check
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" />
+                      <span>
+                        Protected by your own wallet password on this PC
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" />
+                      <span>
+                        1-click USB backup file support for safekeeping
+                      </span>
+                    </li>
+                  </ul>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={startNewWalletFlow}
+                  className="mt-6 inline-flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#F59E0B] px-6 text-sm font-extrabold text-[#081913] shadow-[0_0_24px_rgba(245,158,11,0.28)] transition-all hover:brightness-105"
+                >
+                  <PlusCircle className="h-4 w-4" />
+                  <span>Create My Wallet →</span>
+                </button>
               </div>
 
-              <div className="mt-7 space-y-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthError(null);
-                    setImportMode("json");
-                    setView("import");
-                  }}
-                  className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#D4AF37]/45 bg-[#194232] px-5 text-xs font-extrabold text-[#F3E5AB] transition-colors hover:bg-[#1f523e]"
-                >
-                  <HardDriveDownload className="h-4 w-4 text-[#D4AF37]" />
-                  <span>Restore from Encrypted Backup (.json)</span>
-                </button>
+              {/* Restore Existing Wallet */}
+              <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#0E261D]/90 p-6">
+                <div>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#081913] px-3 py-1 text-xs font-semibold text-[#94A3B8]">
+                    <KeyRound className="h-3.5 w-3.5 text-[#10B981]" />
+                    <span>Already Have a Wallet?</span>
+                  </span>
+                  <h3 className="mt-3.5 text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                    Restore Existing Wallet
+                  </h3>
+                  <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
+                    Choose how you want to bring back your{" "}
+                    <strong className="text-[#F8FAFC]">SLNT</strong> balance and{" "}
+                    <strong className="text-[#F59E0B]">SEALGOLD</strong>{" "}
+                    rewards.
+                  </p>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthError(null);
-                    setImportMode("mnemonic");
-                    setView("import");
-                  }}
-                  className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-[#10B981]/40 bg-[#194232]/50 px-5 text-xs font-bold text-[#F8FAFC] transition-colors hover:bg-[#194232]"
-                >
-                  <Upload className="h-4 w-4 text-[#10B981]" />
-                  <span>Restore with 12 Words / Private Key</span>
-                </button>
+                  <div className="mt-4 space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthError(null);
+                        setImportMode("json");
+                        setView("import");
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-2xl border border-[#D4AF37]/40 bg-[#194232]/85 px-4 py-3 text-left transition-colors hover:border-[#D4AF37] hover:bg-[#194232]"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#D4AF37]/35 bg-[#081913] text-[#D4AF37]">
+                          <HardDriveDownload className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-[#F3E5AB]">
+                            Encrypted Backup File (.json)
+                          </div>
+                          <div className="text-xs text-[#CBD5E1]/85">
+                            Load a saved backup file from your PC or USB drive
+                          </div>
+                        </div>
+                      </div>
+                      <ArrowUpRight className="h-4 w-4 shrink-0 text-[#D4AF37]" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthError(null);
+                        setImportMode("mnemonic");
+                        setView("import");
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-2xl border border-[#10B981]/30 bg-[#081913]/90 px-4 py-3 text-left transition-colors hover:border-[#10B981]/60 hover:bg-[#194232]/50"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#10B981]/35 bg-[#0E261D] text-[#10B981]">
+                          <Upload className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-[#F8FAFC]">
+                            12 or 24 Recovery Words
+                          </div>
+                          <div className="text-xs text-[#94A3B8]">
+                            Restore using your written secret recovery words
+                          </div>
+                        </div>
+                      </div>
+                      <ArrowUpRight className="h-4 w-4 shrink-0 text-[#10B981]" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthError(null);
+                        setImportMode("wif");
+                        setView("import");
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#081913]/75 px-4 py-3 text-left transition-colors hover:border-white/25 hover:bg-[#194232]/35"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-[#0E261D] text-[#CBD5E1]">
+                          <KeyRound className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-[#F8FAFC]">
+                            Private Key
+                          </div>
+                          <div className="text-xs text-[#94A3B8]">
+                            Restore using an exported SealNet secret key
+                          </div>
+                        </div>
+                      </div>
+                      <ArrowUpRight className="h-4 w-4 shrink-0 text-[#94A3B8]" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom 3-Step Flow Strip */}
+            <div className="grid grid-cols-1 gap-3 rounded-2xl border border-white/10 bg-[#081913]/85 p-3.5 sm:grid-cols-3">
+              <div className="flex items-center gap-3 px-2">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#194232] font-mono text-xs font-extrabold text-[#F3E5AB]">
+                  1
+                </span>
+                <div>
+                  <div className="text-xs font-bold text-[#F8FAFC]">
+                    Create or Restore Wallet
+                  </div>
+                  <div className="text-[11px] text-[#94A3B8]">
+                    Save 12 words or load a backup file
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 px-2">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#10B981]/40 bg-[#194232]/70 font-mono text-xs font-extrabold text-[#10B981]">
+                  2
+                </span>
+                <div>
+                  <div className="text-xs font-bold text-[#F8FAFC]">
+                    Set Your Password
+                  </div>
+                  <div className="text-[11px] text-[#94A3B8]">
+                    Used to unlock and confirm transfers
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 px-2">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#F59E0B]/40 bg-[#194232]/70 font-mono text-xs font-extrabold text-[#F59E0B]">
+                  3
+                </span>
+                <div>
+                  <div className="text-xs font-bold text-[#F8FAFC]">
+                    Start 1-Click Mining
+                  </div>
+                  <div className="text-[11px] text-[#94A3B8]">
+                    Rewards go straight to your wallet
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1948,14 +2223,29 @@ export function WalletTab({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => void openExternalUrl(explorerRootUrl)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#194232]/70 px-4 py-1.5 text-xs font-bold text-[#F3E5AB] transition-colors hover:bg-[#194232]"
-            >
-              <span>Open Block Explorer</span>
-              <ArrowUpRight className="h-3.5 w-3.5 text-[#D4AF37]" />
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void refreshExplorer(true)}
+                disabled={isSyncingAny}
+                title="Refresh activity and fetch latest confirmation status"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/10 bg-[#081913] px-3.5 py-1.5 text-xs font-bold text-[#CBD5E1] transition-colors hover:border-[#10B981]/50 hover:text-[#10B981] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${isSyncingAny ? "animate-spin text-[#10B981]" : ""}`}
+                />
+                <span>{isSyncingAny ? "Refreshing..." : "Refresh"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(explorerRootUrl)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#194232]/70 px-4 py-1.5 text-xs font-bold text-[#F3E5AB] transition-colors hover:bg-[#194232]"
+              >
+                <span>Open Block Explorer</span>
+                <ArrowUpRight className="h-3.5 w-3.5 text-[#D4AF37]" />
+              </button>
+            </div>
           </div>
 
           {hasLoadedTransactions && (
@@ -2162,15 +2452,30 @@ export function WalletTab({
                 const formattedTime = tx.time
                   ? new Date(tx.time * 1000).toLocaleString()
                   : "Recent";
+                const settlement = getTxSettlementStatus(tx);
+                const badgeClass =
+                  settlement.stage === "completed"
+                    ? "border-[#10B981]/35 bg-[#10B981]/15 text-[#10B981]"
+                    : settlement.stage === "confirming"
+                      ? "border-[#D4AF37]/35 bg-[#D4AF37]/10 text-[#F3E5AB]"
+                      : "border-[#F59E0B]/35 bg-[#F59E0B]/10 text-[#FDE68A]";
                 return (
                   <div
                     key={tx.txid}
                     className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-[#081913] px-4 py-3 text-xs transition-colors hover:border-[#D4AF37]/30"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-bold text-[#F8FAFC]">
                           {tx.kind || "Transfer"}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
+                        >
+                          {settlement.stage === "completed" && (
+                            <CheckCircle2 className="h-2.5 w-2.5" />
+                          )}
+                          <span>{settlement.badgeLabel}</span>
                         </span>
                         <span className="text-[11px] text-[#94A3B8]">
                           {formattedTime}
@@ -2238,10 +2543,14 @@ export function WalletTab({
                           {tx.slntDelta.toFixed(4)} SLNT
                         </div>
                       )}
-                      <div className="text-[11px] text-[#94A3B8]">
-                        {(tx.confirmations ?? 0) > 0
-                          ? `Confirmed (${tx.confirmations})`
-                          : "Pending"}
+                      <div
+                        className={`text-[11px] ${
+                          settlement.stage === "completed"
+                            ? "font-semibold text-[#10B981]"
+                            : "text-[#94A3B8]"
+                        }`}
+                      >
+                        {settlement.detailLabel}
                       </div>
                     </div>
                   </div>
@@ -2322,7 +2631,7 @@ export function WalletTab({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Send className="h-4 w-4 text-[#F59E0B]" />
-                <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                <h3 className="text-lg font-semibold tracking-[-0.015em] text-[#F8FAFC]">
                   Send Coins
                 </h3>
               </div>
@@ -2333,10 +2642,11 @@ export function WalletTab({
                     type="button"
                     onClick={() => {
                       setSendAsset(asset);
+                      setIsMaxSelected(false);
                       clearPendingTransferModal();
                       setTxError(null);
                     }}
-                    className={`cursor-pointer rounded-full px-3 py-1 font-semibold ${
+                    className={`cursor-pointer rounded-full px-3.5 py-1.5 font-semibold ${
                       sendAsset === asset
                         ? asset === "SLNT"
                           ? "bg-[#10B981] text-[#081913]"
@@ -2351,35 +2661,44 @@ export function WalletTab({
             </div>
 
             {(explorerState?.immatureCoinbaseSlnt ?? 0) > 0 && (
-              <div className="mt-4 flex items-start gap-2 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#F3E5AB]">
+              <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-4 py-3 text-[13px] leading-snug text-[#F3E5AB]">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
                 <span>
                   {(explorerState?.immatureCoinbaseSlnt ?? 0).toFixed(4)} SLNT
-                  is in immature block rewards and cannot be spent until
-                  reaching 100 confirmations (SealNet Core v1.0.4 maturity rule).
+                  is newly mined and will unlock after 100 blocks
+                  (~confirmations).
                 </span>
               </div>
             )}
 
             <form onSubmit={handlePrepareSend} className="mt-4 space-y-4">
               <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-[#CBD5E1]">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-sm font-semibold text-[#CBD5E1]">
                     Send To (SealNet Address)
                   </label>
-                  {recipient.trim() && (
-                    <span
-                      className={`text-[11px] font-medium ${
-                        isValidSealNetAddress(recipient)
-                          ? "text-[#10B981]"
-                          : "text-[#F59E0B]"
-                      }`}
-                    >
-                      {isValidSealNetAddress(recipient)
-                        ? "Valid address"
-                        : "Invalid SealNet address"}
-                    </span>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddressBookError(null);
+                      setAddressBookSearch("");
+                      if (
+                        isValidSealNetAddress(recipient) &&
+                        !findSavedAddressLabel(savedAddresses, recipient)
+                      ) {
+                        setAddressBookAddressInput(recipient.trim());
+                        setAddressBookLabelInput("");
+                      } else {
+                        setAddressBookAddressInput("");
+                        setAddressBookLabelInput("");
+                      }
+                      setAddressBookOpen(true);
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#D4AF37]/35 bg-[#081913] px-3 py-1 text-xs font-semibold text-[#F3E5AB] transition-colors hover:border-[#D4AF37] hover:text-[#F8FAFC]"
+                  >
+                    <BookUser className="h-3.5 w-3.5 text-[#D4AF37]" />
+                    <span>Saved ({savedAddresses.length})</span>
+                  </button>
                 </div>
                 <input
                   type="text"
@@ -2390,15 +2709,111 @@ export function WalletTab({
                     setRecipient(e.target.value);
                     clearPendingTransferModal();
                     setTxError(null);
+                    setInlineSaveOpen(false);
+                    setInlineSaveError(null);
                   }}
-                  placeholder="Paste S... wallet address"
-                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                  placeholder="Paste S... wallet address or pick from Saved"
+                  className="mt-1.5 h-11 w-full rounded-xl border border-white/10 bg-[#081913] px-3.5 font-mono text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
                 />
+                {recipient.trim() && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    {isValidSealNetAddress(recipient) ? (
+                      matchedRecipientLabel ? (
+                        <div className="inline-flex items-center gap-1.5 rounded-full border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-0.5 text-xs font-semibold text-[#10B981]">
+                          <Bookmark className="h-3.5 w-3.5" />
+                          <span>Saved: {matchedRecipientLabel}</span>
+                        </div>
+                      ) : (
+                        <span className="text-xs font-medium text-[#10B981]">
+                          Valid address
+                        </span>
+                      )
+                    ) : (
+                      <span className="text-xs font-medium text-[#F59E0B]">
+                        Invalid SealNet address
+                      </span>
+                    )}
+
+                    {isValidSealNetAddress(recipient) && !inlineSaveOpen && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInlineSaveLabel(matchedRecipientLabel ?? "");
+                          setInlineSaveError(null);
+                          setInlineSaveOpen(true);
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-[#F3E5AB] hover:text-[#F59E0B] hover:underline"
+                      >
+                        {matchedRecipientLabel ? (
+                          <>
+                            <Pencil className="h-3.5 w-3.5" />
+                            <span>Rename Label</span>
+                          </>
+                        ) : (
+                          <>
+                            <Bookmark className="h-3.5 w-3.5" />
+                            <span>Save Address</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {inlineSaveOpen && isValidSealNetAddress(recipient) && (
+                  <div className="mt-2 rounded-xl border border-[#D4AF37]/30 bg-[#081913] p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        maxLength={48}
+                        value={inlineSaveLabel}
+                        onChange={(e) => {
+                          setInlineSaveLabel(e.target.value);
+                          if (inlineSaveError) setInlineSaveError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleSaveInlineAddress();
+                          } else if (e.key === "Escape") {
+                            setInlineSaveOpen(false);
+                          }
+                        }}
+                        placeholder="Label (e.g. Cold Wallet, Pool Fee)..."
+                        aria-label="Label for saved address"
+                        className="h-9 min-w-[160px] flex-1 rounded-lg border border-white/15 bg-[#0E261D] px-3 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D4AF37] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveInlineAddress}
+                        className="inline-flex h-9 cursor-pointer items-center gap-1 rounded-lg bg-[#10B981] px-3.5 text-xs font-extrabold text-[#081913] hover:bg-[#34D399]"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        <span>Save</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInlineSaveOpen(false);
+                          setInlineSaveError(null);
+                        }}
+                        className="inline-flex h-9 cursor-pointer items-center rounded-lg border border-white/10 px-3 text-xs font-semibold text-[#94A3B8] hover:text-[#F8FAFC]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    {inlineSaveError && (
+                      <p className="mt-1.5 text-xs text-red-300">
+                        {inlineSaveError}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-[#CBD5E1]">
+                  <label className="text-sm font-semibold text-[#CBD5E1]">
                     Amount ({sendAsset === "SLNT" ? "SLNT" : "SealGold"})
                   </label>
                   <button
@@ -2410,18 +2825,17 @@ export function WalletTab({
                           utxos.length > 0
                             ? estimateMaxSendableSlnt(utxos, activeFeeRate)
                             : Math.max(0, Number((slntBal - 0.001).toFixed(8)));
-                        setAmountInput(String(maxSend));
+                        setAmountInput(maxSend.toFixed(8));
                       } else {
                         setAmountInput(String(sealgoldBal));
                       }
+                      setIsMaxSelected(true);
                       clearPendingTransferModal();
                       setTxError(null);
                     }}
-                    className="cursor-pointer text-[11px] font-semibold text-[#10B981] hover:underline"
+                    className="cursor-pointer text-xs font-bold text-[#10B981] hover:underline"
                   >
-                    {sendAsset === "SLNT" && slntSpendableSummary.isChunked
-                      ? "Send Max Chunk"
-                      : "Send Max"}
+                    Max
                   </button>
                 </div>
                 <input
@@ -2430,36 +2844,144 @@ export function WalletTab({
                   min="0.00000001"
                   required
                   value={amountInput}
+                  onWheel={(e) => e.currentTarget.blur()}
                   onChange={(e) => {
                     setAmountInput(e.target.value);
+                    setIsMaxSelected(false);
                     clearPendingTransferModal();
                     setTxError(null);
                   }}
                   placeholder="0.00"
-                  className="mt-1.5 h-10 w-full rounded-xl border border-white/10 bg-[#081913] px-3 font-mono text-xs text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
+                  className="sealnet-no-spinner mt-1.5 h-11 w-full rounded-xl border border-white/10 bg-[#081913] px-3.5 font-mono text-sm text-[#F8FAFC] focus:border-[#D4AF37] focus:outline-none"
                 />
-                {sendAsset === "SLNT" && slntSpendableSummary.isChunked && (
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#CBD5E1]/90">
-                    {slntSpendableSummary.spendableUtxoCount.toLocaleString()}{" "}
-                    spendable UTXOs (
-                    {slntSpendableSummary.totalSpendableSlnt.toFixed(4)} SLNT).
-                    Single-tx cap is {MAX_SLNT_INPUTS_PER_TX} inputs (~100 KB):
-                    max{" "}
-                    <strong className="font-mono text-[#10B981]">
-                      {slntSpendableSummary.maxSingleTxSlnt.toFixed(8)} SLNT
-                    </strong>{" "}
-                    per batch (est. fee{" "}
-                    <strong className="font-mono text-[#F3E5AB]">
-                      {slntSpendableSummary.estimatedChunkFeeSlnt.toFixed(6)}{" "}
-                      SLNT
-                    </strong>
-                    ).
-                  </p>
-                )}
+                {sendAsset === "SLNT" &&
+                  slntSpendableSummary.spendableUtxoCount >
+                    MAX_SLNT_INPUTS_PER_TX &&
+                  amountInput.trim() !== "" &&
+                  Number.isFinite(Number(amountInput)) &&
+                  Number(amountInput) > slntSpendableSummary.maxSingleTxSlnt && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F59E0B]/35 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#FDE68A]">
+                      <span>
+                        Max for one transfer right now is{" "}
+                        <strong className="font-mono text-[#F8FAFC]">
+                          {slntSpendableSummary.maxSingleTxSlnt.toFixed(8)} SLNT
+                        </strong>
+                        .
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAmountInput(
+                            slntSpendableSummary.maxSingleTxSlnt.toFixed(8)
+                          );
+                          setIsMaxSelected(true);
+                          clearPendingTransferModal();
+                          setTxError(null);
+                        }}
+                        className="cursor-pointer font-bold text-[#10B981] hover:underline"
+                      >
+                        Use Max
+                      </button>
+                    </div>
+                  )}
+
+                {sendAsset === "SLNT" &&
+                  explorerState &&
+                  (slntSpendableSummary.spendableUtxoCount >
+                  MAX_SLNT_INPUTS_PER_TX ? (
+                    <div className="mt-2.5 space-y-1 leading-relaxed">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[13px] text-[#CBD5E1]">
+                        <span>
+                          Max this send:{" "}
+                          <strong className="font-mono text-[#10B981]">
+                            {slntSpendableSummary.maxSingleTxSlnt.toFixed(8)}{" "}
+                            SLNT
+                          </strong>{" "}
+                          (fee ~
+                          <span className="font-mono text-[#F3E5AB]">
+                            {slntSpendableSummary.estimatedChunkFeeSlnt.toFixed(
+                              6
+                            )}{" "}
+                            SLNT
+                          </span>
+                          )
+                        </span>
+                        <span className="group relative inline-flex items-center">
+                          <button
+                            type="button"
+                            aria-label="Technical transaction limit details"
+                            title={`${slntSpendableSummary.spendableUtxoCount.toLocaleString()} unspent payouts (UTXOs) · max ${MAX_SLNT_INPUTS_PER_TX} inputs (~100 KB) per transaction · Total available: ${slntSpendableSummary.totalSpendableSlnt.toLocaleString(
+                              "en-US",
+                              {
+                                minimumFractionDigits: 4,
+                                maximumFractionDigits: 8,
+                              }
+                            )} SLNT`}
+                            className="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:text-[#F8FAFC] focus:text-[#F8FAFC] focus:outline-none"
+                          >
+                            <Info className="h-3.5 w-3.5" />
+                          </button>
+                          <span
+                            role="tooltip"
+                            className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 hidden w-72 -translate-x-1/2 rounded-xl border border-white/15 bg-[#081913] px-3 py-2 text-xs leading-snug text-[#CBD5E1] shadow-xl group-hover:block group-focus-within:block"
+                          >
+                            {slntSpendableSummary.spendableUtxoCount.toLocaleString()}{" "}
+                            unspent payouts (UTXOs) · max{" "}
+                            {MAX_SLNT_INPUTS_PER_TX} inputs (~100 KB) per
+                            transaction · Total available:{" "}
+                            {slntSpendableSummary.totalSpendableSlnt.toLocaleString(
+                              "en-US",
+                              {
+                                minimumFractionDigits: 4,
+                                maximumFractionDigits: 8,
+                              }
+                            )}{" "}
+                            SLNT
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#94A3B8]">
+                        Why not all{" "}
+                        <span className="font-mono text-[#CBD5E1]">
+                          {slntSpendableSummary.totalSpendableSlnt.toLocaleString(
+                            "en-US",
+                            {
+                              minimumFractionDigits: 4,
+                              maximumFractionDigits: 8,
+                            }
+                          )}{" "}
+                          SLNT
+                        </span>{" "}
+                        at once? Network rules cap each transaction&apos;s data
+                        size (~100 KB), so a balance built from{" "}
+                        {slntSpendableSummary.spendableUtxoCount.toLocaleString()}{" "}
+                        small mining payouts takes about{" "}
+                        {Math.ceil(
+                          slntSpendableSummary.spendableUtxoCount /
+                            MAX_SLNT_INPUTS_PER_TX
+                        )}{" "}
+                        transfers to send in full.
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-xs text-[#94A3B8]">
+                      Available:{" "}
+                      <span className="font-mono text-[#CBD5E1]">
+                        {slntSpendableSummary.totalSpendableSlnt.toLocaleString(
+                          "en-US",
+                          {
+                            minimumFractionDigits: 4,
+                            maximumFractionDigits: 8,
+                          }
+                        )}{" "}
+                        SLNT
+                      </span>
+                    </p>
+                  ))}
               </div>
 
               <div>
-                <span className="block text-xs font-semibold text-[#CBD5E1]">
+                <span className="block text-sm font-semibold text-[#CBD5E1]">
                   Network Fee
                 </span>
                 <div className="mt-1.5 grid grid-cols-3 gap-2">
@@ -2472,7 +2994,7 @@ export function WalletTab({
                         clearPendingTransferModal();
                         setTxError(null);
                       }}
-                      className={`cursor-pointer rounded-xl border px-2.5 py-2 text-center text-[11px] font-semibold transition-colors ${
+                      className={`cursor-pointer rounded-xl border px-3 py-2.5 text-center text-xs font-semibold transition-colors ${
                         feeTier === tier.id
                           ? "border-[#10B981] bg-[#10B981]/15 text-[#10B981]"
                           : "border-white/10 bg-[#081913] text-[#94A3B8] hover:text-[#F8FAFC]"
@@ -2486,9 +3008,9 @@ export function WalletTab({
 
               <button
                 type="submit"
-                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-xs font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B]"
+                className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-sm font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B]"
               >
-                <Send className="h-3.5 w-3.5" />
+                <Send className="h-4 w-4" />
                 <span>
                   {sendAsset === "SLNT" ? "Send SLNT" : "Send SealGold"}
                 </span>
@@ -2496,14 +3018,14 @@ export function WalletTab({
             </form>
 
             {txError && (
-              <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#F3E5AB]">
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-4 py-3 text-[13px] text-[#F3E5AB]">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
                 <span>{txError}</span>
               </div>
             )}
 
             {broadcastResult && (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3.5 py-2.5 text-xs text-[#10B981]">
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-4 py-3 text-[13px] text-[#10B981]">
                 <span className="truncate font-mono font-medium">
                   Broadcasted: {broadcastResult.slice(0, 14)}...
                 </span>
@@ -2517,12 +3039,12 @@ export function WalletTab({
                   >
                     {copiedBroadcastTxId ? (
                       <>
-                        <Check className="h-3 w-3 text-[#10B981]" />
+                        <Check className="h-3.5 w-3.5 text-[#10B981]" />
                         <span>Copied</span>
                       </>
                     ) : (
                       <>
-                        <Copy className="h-3 w-3" />
+                        <Copy className="h-3.5 w-3.5" />
                         <span>Copy TXID</span>
                       </>
                     )}
@@ -2535,7 +3057,7 @@ export function WalletTab({
                     className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-semibold hover:underline"
                   >
                     <span>View in Explorer</span>
-                    <ArrowUpRight className="h-3 w-3" />
+                    <ArrowUpRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
@@ -2547,11 +3069,11 @@ export function WalletTab({
             <div>
               <div className="flex items-center gap-2">
                 <QrCode className="h-4 w-4 text-[#D4AF37]" />
-                <h3 className="text-base font-semibold tracking-[-0.015em] text-[#F8FAFC]">
+                <h3 className="text-lg font-semibold tracking-[-0.015em] text-[#F8FAFC]">
                   Receive SLNT &amp; SealGold
                 </h3>
               </div>
-              <p className="mt-1 text-xs leading-relaxed text-[#CBD5E1]/85">
+              <p className="mt-1.5 text-sm leading-relaxed text-[#CBD5E1]/85">
                 Scan this QR code or share your SealNet S-address below to receive coins or pool mining payouts.
               </p>
 
@@ -2568,11 +3090,11 @@ export function WalletTab({
             </div>
 
             <div className="mt-6 space-y-3">
-              <div className="rounded-xl border border-white/10 bg-[#081913] p-3.5">
-                <div className="text-[11px] font-semibold text-[#94A3B8]">
+              <div className="rounded-xl border border-white/10 bg-[#081913] p-4">
+                <div className="text-xs font-semibold text-[#94A3B8]">
                   Full SealNet Address
                 </div>
-                <div className="mt-1 break-all font-mono text-xs font-semibold text-[#F3E5AB]">
+                <div className="mt-1 break-all font-mono text-sm font-semibold text-[#F3E5AB]">
                   {activeWallet.address}
                 </div>
               </div>
@@ -2580,7 +3102,7 @@ export function WalletTab({
               <button
                 type="button"
                 onClick={() => copyText(activeWallet.address, setCopiedAddress)}
-                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-xs font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B]"
+                className="inline-flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#D4AF37] px-5 text-sm font-extrabold text-[#081913] transition-colors hover:bg-[#F59E0B]"
               >
                 {copiedAddress ? (
                   <>
@@ -2862,8 +3384,16 @@ export function WalletTab({
 
             <div className="mt-4 space-y-2.5 rounded-xl border border-white/10 bg-[#081913] p-4 text-xs">
               <div>
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-                  Send To
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                    Send To
+                  </div>
+                  {matchedPendingTransferLabel && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[#10B981]/35 bg-[#10B981]/10 px-2 py-0.5 text-[10px] font-bold text-[#10B981]">
+                      <Bookmark className="h-2.5 w-2.5" />
+                      <span>{matchedPendingTransferLabel}</span>
+                    </span>
+                  )}
                 </div>
                 <div className="mt-1 break-all font-mono text-xs font-semibold text-[#F3E5AB]">
                   {pendingTransfer.toAddress}
@@ -2976,6 +3506,178 @@ export function WalletTab({
             </div>
           </form>
           ) : null}
+        </div>
+      )}
+
+      {/* Saved Addresses (Address Book) Modal */}
+      {addressBookOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="saved-addresses-title"
+          onClick={() => setAddressBookOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-2xl border border-[#10B981]/35 bg-[#0E261D] p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <BookUser className="h-5 w-5 text-[#D4AF37]" />
+                <div>
+                  <h3
+                    id="saved-addresses-title"
+                    className="text-base font-semibold text-[#F8FAFC]"
+                  >
+                    Saved Addresses
+                  </h3>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Pick a labeled address for transfers or save a new recipient.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddressBookOpen(false)}
+                aria-label="Close Saved Addresses"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/10 text-[#94A3B8] hover:text-[#F8FAFC]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Add / Update Address Form */}
+            <form
+              onSubmit={handleSaveModalAddress}
+              className="mt-4 space-y-2.5 rounded-xl border border-white/10 bg-[#081913] p-3.5"
+            >
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#F3E5AB]">
+                Save New or Update Label
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <input
+                  type="text"
+                  maxLength={48}
+                  value={addressBookLabelInput}
+                  onChange={(e) => {
+                    setAddressBookLabelInput(e.target.value);
+                    if (addressBookError) setAddressBookError(null);
+                  }}
+                  placeholder="Label (e.g. Cold Wallet)"
+                  aria-label="New saved address label"
+                  className="h-9 rounded-lg border border-white/15 bg-[#0E261D] px-3 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D4AF37] focus:outline-none sm:col-span-4"
+                />
+                <input
+                  type="text"
+                  spellCheck={false}
+                  value={addressBookAddressInput}
+                  onChange={(e) => {
+                    setAddressBookAddressInput(e.target.value);
+                    if (addressBookError) setAddressBookError(null);
+                  }}
+                  placeholder="SealNet S-address..."
+                  aria-label="New saved SealNet address"
+                  className="h-9 rounded-lg border border-white/15 bg-[#0E261D] px-3 font-mono text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D4AF37] focus:outline-none sm:col-span-6"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex h-9 cursor-pointer items-center justify-center gap-1 rounded-lg bg-[#D4AF37] px-3 text-xs font-extrabold text-[#081913] hover:bg-[#F59E0B] sm:col-span-2"
+                >
+                  <PlusCircle className="h-3.5 w-3.5" />
+                  <span>Save</span>
+                </button>
+              </div>
+              {addressBookError && (
+                <p className="text-[11px] text-red-300">{addressBookError}</p>
+              )}
+            </form>
+
+            {/* Search bar when more than 3 saved */}
+            {savedAddresses.length > 3 && (
+              <div className="relative mt-3">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3B8]" />
+                <input
+                  type="text"
+                  value={addressBookSearch}
+                  onChange={(e) => setAddressBookSearch(e.target.value)}
+                  placeholder="Search by label or S-address..."
+                  aria-label="Search saved addresses"
+                  className="h-9 w-full rounded-xl border border-white/10 bg-[#081913] pr-3 pl-8 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+            )}
+
+            {/* Saved List */}
+            <div className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-1">
+              {filteredSavedAddresses.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-white/10 bg-[#081913] p-6 text-center text-xs text-[#94A3B8]">
+                  {savedAddresses.length === 0
+                    ? "No saved addresses yet. Add a labeled address above or click Save Address after pasting a recipient."
+                    : "No saved addresses match your search."}
+                </div>
+              ) : (
+                filteredSavedAddresses.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#081913] px-3.5 py-2.5 transition-colors hover:border-[#D4AF37]/40"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handlePickSavedAddress(entry)}
+                      className="min-w-0 flex-1 cursor-pointer text-left"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-xs font-bold text-[#F8FAFC]">
+                          {entry.label}
+                        </span>
+                        {recipient.trim() === entry.address && (
+                          <span className="rounded-full bg-[#10B981]/15 px-2 py-0.5 text-[10px] font-bold text-[#10B981]">
+                            Selected
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-[#F3E5AB]/90">
+                        {entry.address}
+                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handlePickSavedAddress(entry)}
+                        className="cursor-pointer rounded-full bg-[#10B981]/15 px-2.5 py-1 text-[11px] font-bold text-[#10B981] hover:bg-[#10B981]/25"
+                      >
+                        Use
+                      </button>
+                      <button
+                        type="button"
+                        title="Edit label"
+                        aria-label={`Edit ${entry.label}`}
+                        onClick={() => {
+                          setAddressBookLabelInput(entry.label);
+                          setAddressBookAddressInput(entry.address);
+                          setAddressBookError(null);
+                        }}
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/10 text-[#CBD5E1] hover:border-[#D4AF37]/40 hover:text-[#F3E5AB]"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title="Remove saved address"
+                        aria-label={`Remove ${entry.label}`}
+                        onClick={() => handleDeleteSavedAddress(entry.id)}
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/10 text-[#94A3B8] hover:border-red-400/40 hover:text-red-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
         </div>
       )}
 

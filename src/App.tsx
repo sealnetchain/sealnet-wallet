@@ -41,6 +41,8 @@ import {
   fetchWalletAddressSnapshot,
   hydrateWalletTransactions,
   mergeWalletExplorerState,
+  readPersistedWalletTransactions,
+  retainTransactionsWithSent,
   type LiveNetworkOverview,
   type PoolTrackerState,
   type TxHydrationProgress,
@@ -966,6 +968,8 @@ export function App() {
 
       setExplorerState((prev) => {
         if (prev && prev.address === addrSnapshot.address) {
+          const nextTip =
+            resolvedBlockHeight > 0 ? resolvedBlockHeight : prev.blockHeight;
           return {
             ...prev,
             balanceSlnt: addrSnapshot.balanceSlnt,
@@ -973,9 +977,12 @@ export function App() {
             sentSlnt: addrSnapshot.sentSlnt,
             sealgoldBalance: addrSnapshot.sealgoldBalance,
             assetBalances: addrSnapshot.assetBalances,
+            transactions:
+              nextTip > 0 && prev.transactions.length > 0
+                ? retainTransactionsWithSent(prev.transactions, nextTip)
+                : prev.transactions,
             txCount: addrSnapshot.txidsNewestFirst.length,
-            blockHeight:
-              resolvedBlockHeight > 0 ? resolvedBlockHeight : prev.blockHeight,
+            blockHeight: nextTip,
             explorerReachable: true,
             lastSyncedAt: addrSnapshot.lastSyncedAt,
             error: undefined,
@@ -990,7 +997,10 @@ export function App() {
           immatureCoinbaseSlnt: 0,
           assetBalances: addrSnapshot.assetBalances,
           utxos: [],
-          transactions: [],
+          transactions: retainTransactionsWithSent(
+            readPersistedWalletTransactions(addrSnapshot.address),
+            resolvedBlockHeight
+          ),
           txCount: addrSnapshot.txidsNewestFirst.length,
           blockHeight: resolvedBlockHeight,
           explorerReachable: true,
@@ -1210,7 +1220,10 @@ export function App() {
                 immatureCoinbaseSlnt: 0,
                 assetBalances: addrSnapshot.assetBalances,
                 utxos: [],
-                transactions: [],
+                transactions: retainTransactionsWithSent(
+                  readPersistedWalletTransactions(addrSnapshot.address),
+                  resolvedBlockHeight
+                ),
                 txCount: addrSnapshot.txidsNewestFirst.length,
                 blockHeight: resolvedBlockHeight,
                 explorerReachable: true,
@@ -1326,6 +1339,19 @@ export function App() {
     explorerState?.balanceSlnt,
   ]);
 
+  useEffect(() => {
+    if (
+      vaultLoaded &&
+      !storedVault &&
+      !activeWallet &&
+      welcomeDismissed &&
+      activeView !== "transfer"
+    ) {
+      setSettingsOpen(false);
+      setActiveView("transfer");
+    }
+  }, [vaultLoaded, storedVault, activeWallet, welcomeDismissed, activeView]);
+
   function handleExportUsbBackupFromDock() {
     setTransferFocus("backup");
     setActiveView("transfer");
@@ -1340,6 +1366,10 @@ export function App() {
       window.localStorage.setItem(GUIDE_DISMISSED_KEY, "1");
     } catch {
       // Ignore
+    }
+    if (!storedVault && !activeWallet) {
+      setSettingsOpen(false);
+      setActiveView("transfer");
     }
   }
 
@@ -1405,7 +1435,9 @@ export function App() {
         settingsOpen={settingsOpen}
         shareOpen={shareOpen}
         walletUnlocked={Boolean(activeWallet)}
+        walletConfigured={Boolean(storedVault || activeWallet)}
         onSelectView={(v) => {
+          if (!storedVault && !activeWallet && v !== "transfer") return;
           setSettingsOpen(false);
           setShareOpen(false);
           setTransferFocus(
@@ -1418,6 +1450,7 @@ export function App() {
           setShareOpen(true);
         }}
         onOpenSettings={() => {
+          if (!storedVault && !activeWallet) return;
           setShareOpen(false);
           setSettingsOpen(true);
         }}
@@ -1523,19 +1556,27 @@ export function App() {
                 <h1 className="text-2xl font-semibold tracking-[-0.015em] text-[#F8FAFC]">
                   {activeView === "activity"
                     ? "Transactions & Explorer"
-                    : "Send, Receive & Cold Backup"}
+                    : !storedVault && !activeWallet
+                      ? "Set Up Your SealNet Wallet"
+                      : !activeWallet
+                        ? "Unlock Your SealNet Wallet"
+                        : "Send, Receive & Cold Backup"}
                 </h1>
                 <p className="text-sm text-[#94A3B8]">
-                  100% non-custodial SealNet wallet · Offline transaction signing
+                  {!storedVault && !activeWallet
+                    ? "Your wallet stays safely on this computer — only you control your coins"
+                    : "Your private SealNet wallet · Only you control your funds"}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveView("dashboard")}
-                className="cursor-pointer rounded-full border border-[#D4AF37]/35 bg-[#194232]/70 px-5 py-2 text-sm font-bold text-[#F3E5AB] hover:bg-[#194232]"
-              >
-                ← Back to Cockpit
-              </button>
+              {(storedVault || activeWallet) && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView("dashboard")}
+                  className="cursor-pointer rounded-full border border-[#D4AF37]/35 bg-[#194232]/70 px-5 py-2 text-sm font-bold text-[#F3E5AB] hover:bg-[#194232]"
+                >
+                  ← Back to Cockpit
+                </button>
+              )}
             </div>
 
             <WalletTab
